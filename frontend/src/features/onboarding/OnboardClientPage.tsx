@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import type { Navigate } from '@/app/routes'
 import { Icon, type IconName } from '@/components/Icon'
-import { Badge, CopyField, Field, IconChip, PageHead, Spinner, Tabs } from '@/components/ui'
+import { Badge, CopyField, Field, IconChip, PageHead, Spinner, Tabs, type TabItem } from '@/components/ui'
 import { AgentConfigForm } from '@/features/agents/config/AgentConfigForm'
 import { CONFIG_TABS, type ConfigTab } from '@/features/agents/config/tabs'
 import { PhoneLineFields } from '@/features/clients/PhoneLineFields'
@@ -22,7 +22,7 @@ const STEPS: { id: StepId; title: string; sub: string; icon: IconName }[] = [
 ]
 
 // The onboarding agent tabs: the rest (transcription, behaviour, tools) is tuned on the agent page.
-const AGENT_TABS = CONFIG_TABS.filter((t) => t.id === 'prompt' || t.id === 'providers' || t.id === 'voice')
+const AGENT_TABS: TabItem<ConfigTab>[] = CONFIG_TABS.filter((t) => t.id === 'prompt' || t.id === 'providers' || t.id === 'voice')
 const NEW_AGENT = '__new_agent__'
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 
@@ -213,7 +213,7 @@ function Wizard({ clients, catalog, health, navigate, onCreated, onAgain }: Prop
             </div>
           </div>
         </div>
-        <Tabs items={AGENT_TABS} value={agentTab} onChange={setAgentTab} />
+        <Tabs<ConfigTab> items={AGENT_TABS} value={agentTab} onChange={setAgentTab} />
         <div className="card">
           <AgentConfigForm catalog={catalog} health={health} value={config} onChange={setConfig} tab={agentTab} />
         </div>
