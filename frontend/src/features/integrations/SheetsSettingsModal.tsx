@@ -15,7 +15,7 @@ function guess(headers: string[], ...patterns: RegExp[]) {
 }
 
 /** Google Sheets: which sheet and tab, which columns, and whether results are written back. */
-export function SheetsSettingsModal({ integration, onClose, onSaved }: { integration: Integration; onClose: () => void; onSaved: () => void }) {
+export function SheetsSettingsModal({ integration, onClose, onSaved, onDisconnect }: { integration: Integration; onClose: () => void; onSaved: () => void; onDisconnect: () => void }) {
   const s = integration.settings as { spreadsheet_id?: string; tab?: string; columns?: Partial<Columns>; write_back?: boolean; call_existing?: boolean }
   const [link, setLink] = useState(s.spreadsheet_id ? `https://docs.google.com/spreadsheets/d/${s.spreadsheet_id}/edit` : '')
   const [sheet, setSheet] = useState<SheetOptions | null>(null)
@@ -96,7 +96,12 @@ export function SheetsSettingsModal({ integration, onClose, onSaved }: { integra
       onClose={onClose}
       footer={
         <>
-          <span className="error-text">{error}</span>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <button className="btn btn-ghost btn-sm int-disconnect" type="button" onClick={onDisconnect}>
+              Disconnect
+            </button>
+            <span className="error-text">{error}</span>
+          </span>
           <span className="row" style={{ gap: 8, flexWrap: 'nowrap' }}>
             <button className="btn btn-ghost" onClick={onClose}>
               Cancel

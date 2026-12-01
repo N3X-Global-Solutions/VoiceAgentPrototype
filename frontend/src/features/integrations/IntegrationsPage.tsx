@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { Navigate } from '@/app/routes'
-import { Icon, type IconName } from '@/components/Icon'
-import { Badge, EmptyState, IconChip, PageHead, Spinner } from '@/components/ui'
+import { Icon } from '@/components/Icon'
+import { Badge, EmptyState, PageHead, Spinner } from '@/components/ui'
 import { api, type Client, type Integration, type IntegrationCard, type IntegrationProvider } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
 import { ActivityModal } from './ActivityModal'
@@ -9,39 +9,75 @@ import { CalendarSettingsModal } from './CalendarSettingsModal'
 import { SheetsSettingsModal } from './SheetsSettingsModal'
 import { ZohoSettingsModal } from './ZohoSettingsModal'
 
-const INFO: Record<IntegrationProvider, { icon: IconName; tone: 'brand' | 'blue' | 'green'; what: string; does: string[] }> = {
+type Key = IntegrationProvider | 'hubspot' | 'salesforce'
+
+// Official logos, in frontend/public/brands (Google, Zoho, HubSpot, Salesforce marks).
+const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: string; what: string; does: [string, string] }> = {
   zoho_crm: {
-    icon: 'idCard',
-    tone: 'brand',
+    name: 'Zoho CRM',
+    logo: '/brands/zoho.svg',
+    wide: true,
+    kind: 'CRM',
     what: 'Bring in leads from Zoho CRM and update them after every call.',
-    does: ['New Zoho leads arrive on the Leads page within minutes', 'Lead Status, a call summary note and captured details go back to Zoho'],
+    does: ['New Zoho leads arrive on your Leads page within minutes', 'Lead status, a call summary and captured details go back to Zoho'],
+  },
+  hubspot: {
+    name: 'HubSpot',
+    logo: '/brands/hubspot.svg',
+    kind: 'CRM',
+    what: 'Bring in HubSpot contacts and log every call on their timeline.',
+    does: ['New contacts arrive on your Leads page', 'Call outcome and summary go back to HubSpot'],
+  },
+  salesforce: {
+    name: 'Salesforce',
+    logo: '/brands/salesforce.svg',
+    kind: 'CRM',
+    what: 'Bring in Salesforce leads and log every call as an activity.',
+    does: ['New leads arrive on your Leads page', 'Lead status and a call task go back to Salesforce'],
   },
   google_sheets: {
-    icon: 'list',
-    tone: 'green',
+    name: 'Google Sheets',
+    logo: '/brands/google-sheets.svg',
+    kind: 'Spreadsheet',
     what: 'Use a Google Sheet as your lead list.',
     does: ['Rows added to the sheet arrive as new leads', 'Each row gets the call status and summary written back'],
   },
   google_calendar: {
-    icon: 'calendar',
-    tone: 'blue',
+    name: 'Google Calendar',
+    logo: '/brands/google-calendar.svg',
+    kind: 'Calendar',
     what: 'Let your agents book appointments during calls.',
-    does: ['Agents check free times in your calendar', 'Bookings appear in your calendar with the caller’s details'],
+    does: ['Agents check your free times on the call', 'Bookings land in your calendar with the caller’s details'],
   },
 }
 
-const SOON = [
-  { name: 'HubSpot', what: 'Contacts in, call results back.' },
-  { name: 'Salesforce', what: 'Leads in, call results back.' },
+const GROUPS: { title: string; text: string; items: Key[] }[] = [
+  { title: 'CRM', text: 'Bring your leads in and keep your CRM up to date after every call.', items: ['zoho_crm', 'hubspot', 'salesforce'] },
+  { title: 'Google Workspace', text: 'Use a sheet as your lead list, and let agents book into your calendar.', items: ['google_sheets', 'google_calendar'] },
 ]
 
-function syncLine(i: Integration) {
-  if (i.provider === 'google_calendar') return i.settings.calendar_id ? `Booking in ${String(i.settings.calendar_id) === 'primary' ? 'your main calendar' : String(i.settings.calendar_id)}` : ''
-  if (i.provider === 'google_sheets' && !i.settings.spreadsheet_id) return 'Choose the sheet in Settings to start importing.'
-  if (!i.last_sync_at) return 'First import in progress…'
-  const r = i.last_sync_result
-  const added = r.added ? ` · ${r.added} added${r.new ? ` (${r.new} new to call)` : ''}` : ''
-  return `Checked ${timeAgo(i.last_sync_at)}${added}`
+const SOON: Key[] = ['hubspot', 'salesforce']
+
+/** What a connected integration is doing right now, as label/value rows (and whether it needs setup). */
+function facts(i: Integration): { rows: [string, string][]; setup?: string } {
+  const s = i.settings as Record<string, unknown>
+  const rows: [string, string][] = [['Account', i.account || '–']]
+  if (i.provider === 'google_calendar') {
+    const cal = String(s.calendar_id ?? 'primary')
+    rows.push(['Books into', `${cal === 'primary' ? 'Main calendar' : cal} · ${s.duration_minutes ?? 30} min`])
+    return { rows }
+  }
+  if (i.provider === 'google_sheets' && !s.spreadsheet_id) {
+    return { rows, setup: 'Choose your sheet in Settings to start importing leads.' }
+  }
+  if (i.provider === 'google_sheets') rows.push(['Tab', String(s.tab ?? '–')])
+  if (!i.last_sync_at) {
+    rows.push(['Leads', 'First import in progress…'])
+  } else {
+    const r = i.last_sync_result
+    rows.push(['Last check', `${timeAgo(i.last_sync_at)}${r.added ? ` · ${r.added} added${r.new ? `, ${r.new} to call` : ''}` : ''}`])
+  }
+  return { rows }
 }
 
 /** Client portal: connect Zoho CRM, Google Sheets and Google Calendar. */
@@ -52,7 +88,6 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
   const [busy, setBusy] = useState('')
   const [open, setOpen] = useState<{ kind: 'settings' | 'activity'; integration: Integration } | null>(null)
   const [banner, setBanner] = useState(notice)
-
   const [tick, setTick] = useState(0)
   const reload = () => setTick((n) => n + 1)
   const clientId = client?.id
@@ -101,9 +136,122 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
       window.location.assign(url)
     })
 
+  const disconnect = (i: Integration) => {
+    if (!confirm(`Disconnect ${BRAND[i.provider].name}? Leads already imported stay; nothing more is imported or written back.`)) return
+    setOpen(null)
+    void run(`off-${i.id}`, () => api.disconnectIntegration(i.id))
+  }
+
   if (!client) return null
 
-  const connectedName = (p: string) => cards?.find((c) => c.provider === p)?.name ?? p
+  const card = (key: Key): ReactNode => {
+    const brand = BRAND[key]
+    const soon = SOON.includes(key)
+    const data = soon ? undefined : cards?.find((c) => c.provider === key)
+    const i = data?.integration ?? null
+    const broken = i?.status === 'error'
+    const info = i && !broken ? facts(i) : null
+    const state = soon ? 'soon' : broken ? 'attention' : i ? (info?.setup ? 'setup' : 'connected') : 'off'
+
+    return (
+      <article key={key} className={`int-card ${state}`}>
+        <header className="int-head">
+          <span className={`int-logo${brand.wide ? ' wide' : ''}`}>
+            <img src={brand.logo} alt="" />
+          </span>
+          <div className="int-title">
+            <h3>{brand.name}</h3>
+            <span>{brand.kind}</span>
+          </div>
+          {state === 'connected' && (
+            <Badge tone="green" dot>
+              Connected
+            </Badge>
+          )}
+          {state === 'setup' && (
+            <Badge tone="amber" dot>
+              Finish setup
+            </Badge>
+          )}
+          {state === 'attention' && (
+            <Badge tone="red" dot>
+              Needs attention
+            </Badge>
+          )}
+          {state === 'soon' && <Badge tone="gray">Coming soon</Badge>}
+        </header>
+
+        <p className="int-desc">{brand.what}</p>
+
+        <div className="int-body">
+          {info ? (
+            <>
+              <dl className="int-facts">
+                {info.rows.map(([k, v]) => (
+                  <div key={k}>
+                    <dt>{k}</dt>
+                    <dd title={v}>{v}</dd>
+                  </div>
+                ))}
+              </dl>
+              {info.setup && <p className="int-note tone-amber">{info.setup}</p>}
+              {i?.last_error && <p className="int-note tone-red">{i.last_error}</p>}
+            </>
+          ) : broken ? (
+            <p className="int-note tone-red">{i?.last_error || 'The connection stopped working. Connect again.'}</p>
+          ) : (
+            <ul className="int-does">
+              {brand.does.map((d) => (
+                <li key={d}>
+                  <Icon name="check" size={14} />
+                  {d}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <footer className="int-foot">
+          {soon ? (
+            <span className="muted small">We're adding this next.</span>
+          ) : !i ? (
+            data?.available ? (
+              <button className="btn btn-primary" disabled={!!busy} onClick={() => void connect(key as IntegrationProvider)}>
+                {busy === `connect-${key}` ? <Spinner /> : <Icon name="link" size={15} />} Connect {brand.name}
+              </button>
+            ) : (
+              <span className="muted small">Not set up on this server yet. Ask your administrator.</span>
+            )
+          ) : broken ? (
+            <>
+              <button className="btn btn-primary btn-sm" disabled={!!busy || !data?.available} onClick={() => void connect(i.provider)}>
+                <Icon name="link" size={14} /> Connect again
+              </button>
+              <button className="btn btn-ghost btn-sm" onClick={() => disconnect(i)}>
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <>
+              <button className={`btn btn-sm ${info?.setup ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setOpen({ kind: 'settings', integration: i })}>
+                <Icon name="settings" size={14} /> Settings
+              </button>
+              {i.provider !== 'google_calendar' && (
+                <>
+                  <button className="btn btn-ghost btn-sm" disabled={!!busy || !!info?.setup} onClick={() => void run(`sync-${i.id}`, () => api.syncIntegration(i.id))}>
+                    {busy === `sync-${i.id}` ? <Spinner /> : <Icon name="refresh" size={14} />} Sync now
+                  </button>
+                  <button className="btn btn-ghost btn-sm" onClick={() => setOpen({ kind: 'activity', integration: i })}>
+                    <Icon name="history" size={14} /> Activity
+                  </button>
+                </>
+              )}
+            </>
+          )}
+        </footer>
+      </article>
+    )
+  }
 
   return (
     <>
@@ -116,7 +264,9 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
       {banner && (
         <div className={`banner ${banner.ok ? 'tone-green' : 'tone-red'}`}>
           <Icon name={banner.ok ? 'check' : 'alert'} />
-          <span className="grow">{banner.ok ? `${connectedName(banner.text)} is connected. Open Settings to choose how it works.` : banner.text}</span>
+          <span className="grow">
+            {banner.ok ? `${BRAND[banner.text as Key]?.name ?? banner.text} is connected. Open Settings to choose how it works.` : banner.text}
+          </span>
           <button className="btn btn-ghost btn-sm btn-icon" onClick={() => setBanner(undefined)} aria-label="Dismiss">
             <Icon name="x" size={14} />
           </button>
@@ -133,106 +283,19 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
           <Spinner />
         </div>
       ) : (
-        <div className="integration-grid">
-          {cards.map((card) => {
-            const info = INFO[card.provider]
-            const i = card.integration
-            const broken = i?.status === 'error'
-            return (
-              <div key={card.provider} className={`card integration-card${i ? ' on' : ''}`}>
-                <div className="top">
-                  <IconChip icon={info.icon} tone={info.tone} size="lg" />
-                  <div className="grow" style={{ minWidth: 0 }}>
-                    <h3>{card.name}</h3>
-                    {i ? (
-                      <span className="row" style={{ gap: 6 }}>
-                        <Badge tone={broken ? 'red' : 'green'} dot>
-                          {broken ? 'Needs attention' : 'Connected'}
-                        </Badge>
-                        {i.account && <span className="muted small truncate">{i.account}</span>}
-                      </span>
-                    ) : (
-                      <span className="muted small">{info.what}</span>
-                    )}
-                  </div>
-                </div>
-
-                {!i && (
-                  <ul className="integration-does">
-                    {info.does.map((d) => (
-                      <li key={d}>
-                        <Icon name="check" size={13} /> {d}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {i && !broken && <p className="muted small">{syncLine(i)}</p>}
-                {i && (i.last_error || broken) && <p className="line-detail tone-red">{i.last_error || 'Connect again.'}</p>}
-
-                <div className="integration-actions">
-                  {!i ? (
-                    card.available ? (
-                      <button className="btn btn-primary" disabled={!!busy} onClick={() => void connect(card.provider)}>
-                        {busy === `connect-${card.provider}` ? <Spinner /> : <Icon name="link" size={15} />} Connect
-                      </button>
-                    ) : (
-                      <span className="muted small">Not set up on this server yet. Ask your administrator.</span>
-                    )
-                  ) : (
-                    <>
-                      <button className="btn btn-secondary btn-sm" onClick={() => setOpen({ kind: 'settings', integration: i })}>
-                        <Icon name="settings" size={14} /> Settings
-                      </button>
-                      {card.provider !== 'google_calendar' && (
-                        <>
-                          <button className="btn btn-ghost btn-sm" disabled={!!busy || broken} onClick={() => void run(`sync-${i.id}`, () => api.syncIntegration(i.id))}>
-                            {busy === `sync-${i.id}` ? <Spinner /> : <Icon name="refresh" size={14} />} Sync now
-                          </button>
-                          <button className="btn btn-ghost btn-sm" onClick={() => setOpen({ kind: 'activity', integration: i })}>
-                            <Icon name="history" size={14} /> Activity
-                          </button>
-                        </>
-                      )}
-                      {broken && card.available && (
-                        <button className="btn btn-primary btn-sm" disabled={!!busy} onClick={() => void connect(card.provider)}>
-                          <Icon name="link" size={14} /> Connect again
-                        </button>
-                      )}
-                      <button
-                        className="btn btn-ghost btn-sm integration-disconnect"
-                        disabled={!!busy}
-                        onClick={() => {
-                          if (!confirm(`Disconnect ${card.name}? Leads already imported stay; nothing more is imported or written back.`)) return
-                          void run(`off-${i.id}`, () => api.disconnectIntegration(i.id))
-                        }}
-                      >
-                        Disconnect
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-            )
-          })}
-          {SOON.map((s) => (
-            <div key={s.name} className="card integration-card soon">
-              <div className="top">
-                <IconChip icon="link" tone="gray" size="lg" />
-                <div className="grow">
-                  <h3>{s.name}</h3>
-                  <span className="muted small">{s.what}</span>
-                </div>
-              </div>
-              <div className="integration-actions">
-                <Badge tone="gray">Coming soon</Badge>
-              </div>
+        GROUPS.map((g) => (
+          <section key={g.title} className="int-group">
+            <div className="int-group-head">
+              <h2>{g.title}</h2>
+              <p>{g.text}</p>
             </div>
-          ))}
-        </div>
+            <div className="int-grid">{g.items.map(card)}</div>
+          </section>
+        ))
       )}
 
       {cards && cards.every((c) => !c.available) && (
-        <div className="card" style={{ marginTop: 'var(--gap)' }}>
+        <div className="card">
           <EmptyState icon="link" tone="gray" title="Integrations aren't set up on this server yet">
             Your administrator needs to add the Zoho and Google app keys to the server first.
           </EmptyState>
@@ -241,13 +304,13 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
 
       {open?.kind === 'activity' && <ActivityModal integration={open.integration} onClose={() => setOpen(null)} />}
       {open?.kind === 'settings' && open.integration.provider === 'zoho_crm' && (
-        <ZohoSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} />
+        <ZohoSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
       )}
       {open?.kind === 'settings' && open.integration.provider === 'google_sheets' && (
-        <SheetsSettingsModal integration={open.integration} onClose={() => setOpen(null)} onSaved={reload} />
+        <SheetsSettingsModal integration={open.integration} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
       )}
       {open?.kind === 'settings' && open.integration.provider === 'google_calendar' && (
-        <CalendarSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} />
+        <CalendarSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
       )}
     </>
   )

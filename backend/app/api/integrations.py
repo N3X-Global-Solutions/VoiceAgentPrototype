@@ -6,6 +6,7 @@ the signed state plus the nonce cookie set by Connect.
 """
 
 import re
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from loguru import logger
@@ -100,6 +101,9 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
         tokens, settings, account = await oauth.exchange_code(provider, params["code"], params)
     except OAuthError as e:
         return _back(False, str(e))
+    except httpx.HTTPError as e:
+        logger.warning(f"OAuth callback couldn't reach the provider: {e!r}")
+        return _back(False, "Couldn't reach the sign-in service just now. Try connecting again in a minute.")
 
     integration = db.exec(select(Integration).where(Integration.client_id == client_id, Integration.provider == provider)).first()
     reconnect = integration is not None
@@ -229,6 +233,9 @@ async def options(integration_id: str, spreadsheet: str = "", tab: str = "", who
         raise HTTPException(409, str(e)) from e
     except (zoho.ZohoError, google.GoogleError) as e:
         raise HTTPException(422, str(e)) from e
+    except httpx.HTTPError as e:
+        logger.warning(f"{integration.provider} options lookup failed: {e!r}")
+        raise HTTPException(502, f"Couldn't reach {PROVIDERS[integration.provider]['name']} right now. Try again in a minute.") from e
 
 
 @router.post("/api/integrations/{integration_id}/sync")

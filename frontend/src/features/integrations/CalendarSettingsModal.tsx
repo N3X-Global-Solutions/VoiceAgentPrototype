@@ -16,7 +16,7 @@ type Settings = {
 }
 
 /** Google Calendar: where bookings go, when people can book, and which agents may book. */
-export function CalendarSettingsModal({ integration, client, onClose, onSaved }: { integration: Integration; client: Client; onClose: () => void; onSaved: () => void }) {
+export function CalendarSettingsModal({ integration, client, onClose, onSaved, onDisconnect }: { integration: Integration; client: Client; onClose: () => void; onSaved: () => void; onDisconnect: () => void }) {
   const s = integration.settings as Partial<Settings>
   const [value, setValue] = useState<Settings>({
     calendar_id: s.calendar_id ?? 'primary',
@@ -63,7 +63,12 @@ export function CalendarSettingsModal({ integration, client, onClose, onSaved }:
       onClose={onClose}
       footer={
         <>
-          <span className="error-text">{error}</span>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <button className="btn btn-ghost btn-sm int-disconnect" type="button" onClick={onDisconnect}>
+              Disconnect
+            </button>
+            <span className="error-text">{error}</span>
+          </span>
           <span className="row" style={{ gap: 8, flexWrap: 'nowrap' }}>
             <button className="btn btn-ghost" onClick={onClose}>
               Cancel

@@ -23,7 +23,7 @@ const OUTCOMES: [string, string][] = [
 ]
 
 /** Zoho CRM: which leads get called, and what goes back to Zoho after each call. */
-export function ZohoSettingsModal({ integration, client, onClose, onSaved }: { integration: Integration; client: Client; onClose: () => void; onSaved: () => void }) {
+export function ZohoSettingsModal({ integration, client, onClose, onSaved, onDisconnect }: { integration: Integration; client: Client; onClose: () => void; onSaved: () => void; onDisconnect: () => void }) {
   const s = integration.settings as Partial<Settings>
   const [value, setValue] = useState<Settings>({
     new_statuses: s.new_statuses ?? ['', 'Not Contacted'],
@@ -69,7 +69,12 @@ export function ZohoSettingsModal({ integration, client, onClose, onSaved }: { i
       onClose={onClose}
       footer={
         <>
-          <span className="error-text">{error}</span>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <button className="btn btn-ghost btn-sm int-disconnect" type="button" onClick={onDisconnect}>
+              Disconnect
+            </button>
+            {options && <span className="error-text">{error}</span>}
+          </span>
           <span className="row" style={{ gap: 8, flexWrap: 'nowrap' }}>
             <button className="btn btn-ghost" onClick={onClose}>
               Cancel
