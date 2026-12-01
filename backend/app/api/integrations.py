@@ -1,0 +1,255 @@
+"""Integrations: a client connects Zoho CRM, Google Sheets or Google Calendar (app.integrations).
+
+Connect -> the provider's sign-in -> /api/integrations/{zoho|google}/callback -> back to the
+Integrations page. The callback is public (the provider sends the browser there) and trusts only
+the signed state plus the nonce cookie set by Connect.
+"""
+
+import re
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
+from loguru import logger
+from pydantic import BaseModel, Field, field_validator
+from sqlmodel import Session, select
+
+from app.api.deps import client_or_404
+from app.core.db import Agent, Integration, Lead, SyncJob, get_session
+from app.core.security import Principal, principal
+from app.integrations import google, oauth, zoho
+from app.integrations.oauth import PROVIDERS, OAuthError, ReconnectNeeded
+from app.integrations.sync import sync_now
+from app.outreach.leads import OUTCOMES, display_name, now
+
+router = APIRouter(tags=["integrations"])
+
+_TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _integration_or_404(db: Session, integration_id: str, who: Principal) -> Integration:
+    integration = db.get(Integration, integration_id)
+    if integration is None or not (who.is_admin or who.client_id == integration.client_id):
+        raise HTTPException(404, "Integration not found")
+    return integration
+
+
+def integration_out(integration: Integration) -> dict:
+    data = integration.model_dump(exclude={"secrets"})  # tokens never leave the server
+    data["name"] = PROVIDERS[integration.provider]["name"]
+    return data
+
+
+@router.get("/api/integrations")
+def list_integrations(client_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    client_or_404(db, who, client_id)
+    connected = {i.provider: i for i in db.exec(select(Integration).where(Integration.client_id == client_id)).all()}
+    return [
+        {"provider": p, "name": info["name"], "available": oauth.available(p), "integration": integration_out(connected[p]) if p in connected else None}
+        for p, info in PROVIDERS.items()
+    ]
+
+
+# ---------------------------------------------------------------- connecting
+
+
+class ConnectIn(BaseModel):
+    client_id: str
+
+
+@router.post("/api/integrations/{provider}/connect")
+def connect(provider: str, body: ConnectIn, request: Request, response: Response, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """Where to send the browser to sign in. Sets the nonce cookie the callback checks."""
+    if provider not in PROVIDERS:
+        raise HTTPException(404, "Unknown integration")
+    client_or_404(db, who, body.client_id)
+    if not oauth.available(provider):
+        raise HTTPException(400, f"{PROVIDERS[provider]['name']} isn't set up on this server yet. Ask your administrator.")
+    nonce = oauth.new_nonce()
+    response.set_cookie(
+        oauth.NONCE_COOKIE,
+        nonce,
+        max_age=oauth.STATE_TTL_SECS,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+        path="/api/integrations",
+    )
+    return {"url": oauth.authorize_url(provider, oauth.make_state(body.client_id, provider, nonce))}
+
+
+def _back(ok: bool, text: str) -> RedirectResponse:
+    from urllib.parse import quote
+
+    target = f"/#/integrations/connected/{text}" if ok else f"/#/integrations/failed/{quote(text, safe='')}"
+    resp = RedirectResponse(target, status_code=303)
+    resp.delete_cookie(oauth.NONCE_COOKIE, path="/api/integrations")
+    return resp
+
+
+@router.get("/api/integrations/{app}/callback")
+async def callback(app: str, request: Request, db: Session = Depends(get_session)):
+    params = dict(request.query_params)
+    try:
+        state = oauth.read_state(params.get("state", ""), request.cookies.get(oauth.NONCE_COOKIE))
+        provider, client_id = state["p"], state["c"]
+        if PROVIDERS[provider]["app"] != app:
+            raise OAuthError("The sign-in came back to the wrong place. Start again.")
+        if params.get("error"):
+            raise OAuthError("Access wasn't allowed, so nothing was connected." if params["error"] in ("access_denied", "access-denied") else f"The sign-in failed ({params['error']}).")
+        if not params.get("code"):
+            raise OAuthError("The sign-in didn't complete. Start again.")
+        tokens, settings, account = await oauth.exchange_code(provider, params["code"], params)
+    except OAuthError as e:
+        return _back(False, str(e))
+
+    integration = db.exec(select(Integration).where(Integration.client_id == client_id, Integration.provider == provider)).first()
+    reconnect = integration is not None
+    if integration is None:
+        integration = Integration(client_id=client_id, provider=provider)
+    oauth.store_connection(integration, tokens, settings, account)
+    db.add(integration)
+    db.commit()
+    db.refresh(integration)
+    try:  # fill in the account name and sensible defaults
+        if provider == "zoho_crm":
+            integration.account = await zoho.org_name(db, integration)
+            if not reconnect:
+                integration.settings = {**integration.settings, **zoho.default_settings((await zoho.lead_options(db, integration))["statuses"])}
+        elif provider == "google_calendar" and not reconnect:
+            integration.settings = {**google.calendar_defaults(), **integration.settings}
+        elif provider == "google_sheets" and not reconnect:
+            integration.settings = {"write_back": True, "call_existing": False, **integration.settings}
+        db.add(integration)
+        db.commit()
+    except Exception as e:
+        logger.warning(f"{provider} connected, but setup lookups failed: {e}")
+    return _back(True, provider)
+
+
+@router.delete("/api/integrations/{integration_id}", status_code=204)
+async def disconnect(integration_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """Disconnect and revoke our access. Leads already imported stay."""
+    integration = _integration_or_404(db, integration_id, who)
+    await oauth.revoke(integration)
+    for job in db.exec(select(SyncJob).where(SyncJob.integration_id == integration.id, SyncJob.status == "pending")).all():
+        db.delete(job)
+    db.delete(integration)
+    db.commit()
+
+
+# ---------------------------------------------------------------- settings
+
+
+class ZohoSettings(BaseModel):
+    new_statuses: list[str] = Field(default_factory=list, max_length=50)
+    recent_days: int = Field(default=0, ge=0, le=30)
+    status_map: dict[str, str] = Field(default_factory=dict)
+    field_map: dict[str, str] = Field(default_factory=dict)
+    add_notes: bool = True
+
+    @field_validator("status_map")
+    @classmethod
+    def _outcomes(cls, v: dict[str, str]) -> dict[str, str]:
+        return {k: s for k, s in v.items() if k in (*OUTCOMES, "unreachable") and s}
+
+
+class SheetsSettings(BaseModel):
+    spreadsheet: str = Field(max_length=500)  # link or id
+    tab: str = Field(max_length=200)
+    columns: dict[str, str] = Field(default_factory=dict)  # phone, first_name, last_name, full_name, email -> header
+    write_back: bool = True
+    call_existing: bool = False
+
+
+class CalendarSettings(BaseModel):
+    calendar_id: str = Field(default="primary", max_length=300)
+    duration_minutes: int = Field(default=30, ge=10, le=240)
+    day_start: str = "10:00"
+    day_end: str = "19:00"
+    days: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4, 5])
+    horizon_days: int = Field(default=7, ge=1, le=60)
+    agent_ids: list[str] = Field(default_factory=list)
+    event_title: str = Field(default="Appointment: {name}", max_length=120)
+
+    @field_validator("day_start", "day_end")
+    @classmethod
+    def _time(cls, v: str) -> str:
+        if not _TIME.match(v):
+            raise ValueError("Times are HH:MM, e.g. 10:00")
+        return v
+
+
+@router.put("/api/integrations/{integration_id}")
+def update_settings(integration_id: str, body: dict, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    integration = _integration_or_404(db, integration_id, who)
+    current = integration.settings or {}
+    if integration.provider == "zoho_crm":
+        new = ZohoSettings.model_validate(body).model_dump()
+    elif integration.provider == "google_sheets":
+        parsed = SheetsSettings.model_validate(body)
+        sid = google.spreadsheet_id(parsed.spreadsheet)
+        if not sid:
+            raise HTTPException(422, "Paste the spreadsheet's link (from the browser's address bar).")
+        if not parsed.columns.get("phone"):
+            raise HTTPException(422, "Choose the column with the phone numbers.")
+        new = {"spreadsheet_id": sid, "tab": parsed.tab, "columns": {k: v for k, v in parsed.columns.items() if v}, "write_back": parsed.write_back, "call_existing": parsed.call_existing}
+        if sid != current.get("spreadsheet_id") or parsed.tab != current.get("tab"):
+            integration.sync_cursor = ""  # another sheet: its existing rows are "existing" again
+            integration.last_sync_at = None
+    else:
+        parsed = CalendarSettings.model_validate(body)
+        if parsed.day_start >= parsed.day_end:
+            raise HTTPException(422, "Booking hours must end after they start.")
+        mine = {a.id for a in db.exec(select(Agent).where(Agent.client_id == integration.client_id)).all()}
+        new = {**parsed.model_dump(), "agent_ids": [a for a in parsed.agent_ids if a in mine], "days": sorted({d for d in parsed.days if 0 <= d <= 6})}
+    integration.settings = {**current, **new}
+    integration.updated_at = now()
+    db.add(integration)
+    db.commit()
+    db.refresh(integration)
+    return integration_out(integration)
+
+
+@router.get("/api/integrations/{integration_id}/options")
+async def options(integration_id: str, spreadsheet: str = "", tab: str = "", who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """What the settings screen offers: Zoho statuses and fields; a sheet's tabs and headers; calendars."""
+    integration = _integration_or_404(db, integration_id, who)
+    try:
+        if integration.provider == "zoho_crm":
+            return await zoho.lead_options(db, integration)
+        if integration.provider == "google_calendar":
+            return {"calendars": await google.calendars(db, integration)}
+        sid = google.spreadsheet_id(spreadsheet) if spreadsheet else integration.settings.get("spreadsheet_id")
+        if not sid:
+            return {"title": "", "tabs": [], "tab": "", "headers": []}
+        return {"spreadsheet_id": sid, **await google.sheet_info(db, integration, sid, tab or integration.settings.get("tab", ""))}
+    except ReconnectNeeded as e:
+        integration.status, integration.last_error = "error", str(e)
+        db.add(integration)
+        db.commit()
+        raise HTTPException(409, str(e)) from e
+    except (zoho.ZohoError, google.GoogleError) as e:
+        raise HTTPException(422, str(e)) from e
+
+
+@router.post("/api/integrations/{integration_id}/sync")
+async def sync(integration_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    integration = _integration_or_404(db, integration_id, who)
+    if integration.provider == "google_calendar":
+        raise HTTPException(400, "The calendar doesn't import anything.")
+    try:
+        result = await sync_now(db, integration)
+    except ReconnectNeeded as e:
+        raise HTTPException(409, str(e)) from e
+    except Exception as e:
+        raise HTTPException(422, str(e)[:300]) from e
+    return {"result": result, "integration": integration_out(integration)}
+
+
+@router.get("/api/integrations/{integration_id}/activity")
+def activity(integration_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """Recent write-backs (call results sent to the CRM or sheet)."""
+    integration = _integration_or_404(db, integration_id, who)
+    jobs = db.exec(select(SyncJob).where(SyncJob.integration_id == integration.id).order_by(SyncJob.created_at.desc()).limit(30)).all()
+    leads = {x.id: x for x in db.exec(select(Lead).where(Lead.id.in_([j.lead_id for j in jobs]))).all()} if jobs else {}
+    return [{**j.model_dump(), "lead_name": display_name(leads[j.lead_id]) if j.lead_id in leads else "Deleted lead"} for j in jobs]
+

@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { EmptyState, PageHead } from '@/components/ui'
 import type { Client } from '@/lib/api'
 import { CallTable } from './CallTable'
-import { CHANNEL_LABEL, agentIndex, useCalls, type AgentRef } from './useCalls'
+import { CHANNEL_LABEL, agentIndex, statusLabel, useCalls, type AgentRef } from './useCalls'
 
 /** Workspace-wide call logs with search and filters. */
 export function CallLogsPage({ clients, onOpenAgent }: { clients: Client[]; onOpenAgent: (ref: AgentRef) => void }) {
+  const { isAdmin } = useSession()
   const calls = useCalls(undefined, 0, 200, 10000)
   const agents = useMemo(() => agentIndex(clients), [clients])
   const [query, setQuery] = useState('')
@@ -26,7 +28,11 @@ export function CallLogsPage({ clients, onOpenAgent }: { clients: Client[]; onOp
 
   return (
     <>
-      <PageHead eyebrow="Monitoring" title="Call logs" description="Every call across all agents, newest first (last 200), with transcripts, latency and cost." />
+      <PageHead
+        eyebrow="Monitoring"
+        title="Call logs"
+        description={isAdmin ? 'Every call across all agents, newest first (last 200), with transcripts, latency and cost.' : 'Every call with your agents, newest first, with transcripts and a summary of each conversation.'}
+      />
       <div className="card">
         <div className="table-toolbar">
           <div className="input-icon">
@@ -45,7 +51,7 @@ export function CallLogsPage({ clients, onOpenAgent }: { clients: Client[]; onOp
             <option value="">All statuses</option>
             {statuses.map((s) => (
               <option key={s} value={s}>
-                {s}
+                {statusLabel(s)}
               </option>
             ))}
           </select>

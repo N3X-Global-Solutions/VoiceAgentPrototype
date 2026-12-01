@@ -44,6 +44,9 @@ PUBLIC_API_PATHS = {
     "/api/auth/logout",
     "/api/auth/me",
     "/api/demo/order-status",
+    # OAuth sign-ins come back here from Zoho/Google; they're checked by signed state + cookie.
+    "/api/integrations/zoho/callback",
+    "/api/integrations/google/callback",
 }
 
 # The only routes a client login may call (method, path). Each one also checks ownership.
@@ -67,6 +70,23 @@ CLIENT_ROUTES: list[tuple[set[str], re.Pattern[str]]] = [
     ({"GET"}, re.compile(r"/api/calls")),
     ({"GET"}, re.compile(rf"/api/calls/{_ID}")),
     ({"POST"}, re.compile(r"/api/translate")),
+    # Leads, campaigns and knowledge base (each route checks the record is the client's own).
+    ({"GET"}, re.compile(r"/api/leads")),
+    ({"POST"}, re.compile(rf"/api/clients/{_ID}/leads(/import)?")),
+    ({"GET", "PUT", "DELETE"}, re.compile(rf"/api/leads/{_ID}")),
+    ({"POST"}, re.compile(rf"/api/leads/{_ID}/(call|reset)")),
+    ({"GET"}, re.compile(r"/api/campaigns")),
+    ({"POST"}, re.compile(rf"/api/clients/{_ID}/campaigns(/preview)?")),
+    ({"GET"}, re.compile(rf"/api/campaigns/{_ID}")),
+    ({"POST"}, re.compile(rf"/api/campaigns/{_ID}/(pause|resume|cancel)")),
+    ({"GET"}, re.compile(r"/api/knowledge")),
+    ({"POST"}, re.compile(rf"/api/clients/{_ID}/knowledge")),
+    ({"GET", "PUT", "DELETE"}, re.compile(rf"/api/knowledge/{_ID}")),
+    ({"GET"}, re.compile(r"/api/integrations")),
+    ({"POST"}, re.compile(r"/api/integrations/(zoho_crm|google_sheets|google_calendar)/connect")),
+    ({"PUT", "DELETE"}, re.compile(rf"/api/integrations/{_ID}")),
+    ({"GET"}, re.compile(rf"/api/integrations/{_ID}/(options|activity)")),
+    ({"POST"}, re.compile(rf"/api/integrations/{_ID}/sync")),
 ]
 
 
@@ -162,6 +182,11 @@ SIGNING_KEY = hashlib.sha256(_secret() + b"\0" + config.ADMIN_PASSWORD.encode())
 def _sign(payload: str) -> str:
     mac = hmac.new(SIGNING_KEY, payload.encode(), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(mac).decode().rstrip("=")
+
+
+def sign_value(value: str) -> str:
+    """A short signature for values in public callback URLs (e.g. a call's status webhook)."""
+    return _sign(f"value|{value}")[:32]
 
 
 def make_token(subject: str, epoch: int = 0) -> str:

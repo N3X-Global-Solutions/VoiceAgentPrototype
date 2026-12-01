@@ -2,6 +2,9 @@ import { useEffect, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from './Icon'
 
+// Open dialogs, newest last: only the top one reacts to Esc and arrow keys.
+const openModals: object[] = []
+
 /**
  * Centered dialog. Closes on Esc, on the close button, or on a click outside the panel.
  * Locks page scroll while open and returns focus to the element that opened it.
@@ -40,15 +43,19 @@ export function Modal({
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null
     const { overflow } = document.body.style
+    const token = {}
+    openModals.push(token)
     document.body.style.overflow = 'hidden'
     panelRef.current?.focus()
     const onKey = (e: KeyboardEvent) => {
+      if (openModals[openModals.length - 1] !== token) return // a dialog opened on top handles keys
       if (e.key === 'Escape') onCloseRef.current()
       else onKeyRef.current?.(e)
     }
     window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('keydown', onKey)
+      openModals.splice(openModals.indexOf(token), 1)
       document.body.style.overflow = overflow
       opener?.focus?.()
     }

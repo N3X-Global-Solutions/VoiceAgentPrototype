@@ -1,0 +1,262 @@
+import { useEffect, useState } from 'react'
+import type { Navigate } from '@/app/routes'
+import { Icon } from '@/components/Icon'
+import { Badge, EmptyState, IconChip, Spinner } from '@/components/ui'
+import { LeadModal } from '@/features/leads/LeadModal'
+import { api, type Campaign, type CampaignEntry, type Client, type EntryStatus } from '@/lib/api'
+import { formatDate } from '@/lib/format'
+import { CAMPAIGN_STATUS, ENTRY_STATUS, OUTCOME, daysLabel, entryDetail, progressOf, windowLabel } from '@/lib/leads'
+
+type Detail = Campaign & { entries: CampaignEntry[] }
+
+const ENTRY_FILTERS: { id: EntryStatus | ''; label: string }[] = [
+  { id: '', label: 'All' },
+  { id: 'queued', label: 'Queued' },
+  { id: 'calling', label: 'Calling' },
+  { id: 'retry', label: 'Retry pending' },
+  { id: 'done', label: 'Answered' },
+  { id: 'unreachable', label: 'Unreachable' },
+]
+
+/** One campaign: live progress, outcomes, controls, and every lead in it. */
+export function CampaignDetail({ id, clients, navigate }: { id: string; clients: Client[]; navigate: Navigate }) {
+  const [c, setC] = useState<Detail | null>(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState('')
+  const [filter, setFilter] = useState<EntryStatus | ''>('')
+  const [openLead, setOpenLead] = useState<string | null>(null)
+  const [tick, setTick] = useState(0)
+
+  useEffect(() => {
+    let cancelled = false
+    const load = () =>
+      api
+        .campaign(id)
+        .then((d) => {
+          if (!cancelled) {
+            setC(d)
+            setError('')
+          }
+        })
+        .catch((e) => !cancelled && setError(e instanceof Error ? e.message : String(e)))
+    void load()
+    const t = setInterval(load, 4000)
+    return () => {
+      cancelled = true
+      clearInterval(t)
+    }
+  }, [id, tick])
+
+  const act = async (action: 'pause' | 'resume' | 'cancel') => {
+    if (action === 'cancel' && !confirm('Cancel this campaign? Calls in progress finish; leads not called yet go back to new.')) return
+    setBusy(action)
+    try {
+      await api.campaignAction(id, action)
+      setTick((n) => n + 1)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  if (!c) {
+    return error ? (
+      <div className="card">
+        <EmptyState
+          icon="megaphone"
+          tone="gray"
+          title="Campaign not found"
+          action={
+            <button className="btn btn-secondary" onClick={() => navigate({ page: 'campaigns' })}>
+              Back to campaigns
+            </button>
+          }
+        >
+          {error}
+        </EmptyState>
+      </div>
+    ) : (
+      <div className="splash" style={{ minHeight: 280 }}>
+        <Spinner />
+      </div>
+    )
+  }
+
+  const st = CAMPAIGN_STATUS[c.status]
+  const s = c.stats.by_status
+  const o = c.stats.outcomes
+  const { finished, pct } = progressOf(c)
+  const client = clients.find((x) => x.id === c.client_id)
+  const shown = filter ? c.entries.filter((e) => e.status === filter) : c.entries
+  const tiles: { label: string; value: number; tone?: string }[] = [
+    { label: 'Leads', value: c.total },
+    { label: 'Answered', value: s.done ?? 0, tone: 'green' },
+    { label: 'Interested', value: o.interested ?? 0, tone: 'green' },
+    { label: 'Call back', value: o.callback ?? 0, tone: 'blue' },
+    { label: 'Retry pending', value: s.retry ?? 0, tone: 'amber' },
+    { label: 'Unreachable', value: s.unreachable ?? 0, tone: 'red' },
+    { label: 'Still to call', value: (s.queued ?? 0) + (s.calling ?? 0) },
+  ]
+
+  return (
+    <>
+      <div className="card campaign-head">
+        <IconChip icon="megaphone" tone="brand" size="lg" />
+        <div className="grow" style={{ minWidth: 0 }}>
+          <div className="eyebrow">
+            <button className="row-link" onClick={() => navigate({ page: 'campaigns' })}>
+              <Icon name="back" size={13} /> Campaigns
+            </button>
+          </div>
+          <h1 className="truncate">{c.name}</h1>
+          <div className="meta">
+            <Badge tone={st.tone} dot>
+              {st.label}
+            </Badge>
+            {c.always_on && (
+              <Badge tone="brand" icon="refresh" title="Calls new leads as they arrive">
+                Always on
+              </Badge>
+            )}
+            <Badge icon="bot">{c.agent_name}</Badge>
+            <Badge icon="phone">{c.line_number}</Badge>
+            <Badge icon="clock">
+              {daysLabel(c.days)} · {windowLabel(c.window_start, c.window_end)} IST
+            </Badge>
+            <Badge icon="refresh">
+              {c.max_attempts} {c.max_attempts === 1 ? 'try' : 'tries'} · {c.max_concurrent} at a time
+            </Badge>
+            <span className="faint small">Created {formatDate(c.created_at, true)}</span>
+          </div>
+        </div>
+        <div className="row" style={{ gap: 8, flexWrap: 'nowrap' }}>
+          {(c.status === 'running' || c.status === 'scheduled') && (
+            <button className="btn btn-secondary" onClick={() => void act('pause')} disabled={!!busy}>
+              {busy === 'pause' ? <Spinner /> : <Icon name="pause" size={14} />} Pause
+            </button>
+          )}
+          {c.status === 'paused' && (
+            <button className="btn btn-primary" onClick={() => void act('resume')} disabled={!!busy}>
+              {busy === 'resume' ? <Spinner /> : <Icon name="play" size={14} />} Resume
+            </button>
+          )}
+          {(c.status === 'running' || c.status === 'scheduled' || c.status === 'paused') && (
+            <button className="btn btn-danger" onClick={() => void act('cancel')} disabled={!!busy}>
+              Cancel
+            </button>
+          )}
+        </div>
+      </div>
+
+      {c.status === 'paused' && c.last_error && (
+        <div className="banner tone-amber">
+          <Icon name="alert" /> <span className="grow">{c.last_error}</span>
+        </div>
+      )}
+      {c.status === 'scheduled' && c.start_at && (
+        <div className="banner tone-blue">
+          <Icon name="calendar" /> <span className="grow">Starts {formatDate(c.start_at, true)}.</span>
+        </div>
+      )}
+      {c.next_window_at && (
+        <div className="banner tone-blue">
+          <Icon name="clock" /> <span className="grow">Outside calling hours. Calls resume {formatDate(c.next_window_at, true)}.</span>
+        </div>
+      )}
+      {error && (
+        <div className="banner tone-red">
+          <Icon name="alert" /> <span className="grow">{error}</span>
+        </div>
+      )}
+
+      <div className="card campaign-progress">
+        <div className="row between">
+          <strong>
+            {finished} of {c.total} leads done
+          </strong>
+          <span className="muted small">{pct}%</span>
+        </div>
+        <div className="progress lg">
+          <span style={{ width: `${pct}%` }} />
+        </div>
+        <div className="campaign-tiles">
+          {tiles.map((t) => (
+            <div key={t.label} className="campaign-tile">
+              <span className="label">
+                {t.tone && <span className={`dot tone-${t.tone}`} aria-hidden="true" />}
+                {t.label}
+              </span>
+              <span className="value">{t.value.toLocaleString()}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="table-toolbar">
+          <div className="segmented">
+            {ENTRY_FILTERS.map((f) => (
+              <button key={f.id || 'all'} className={filter === f.id ? 'active' : ''} onClick={() => setFilter(f.id)}>
+                {f.label}
+                {f.id && s[f.id] ? <span className="seg-count">{s[f.id]}</span> : null}
+              </button>
+            ))}
+          </div>
+          <span className="muted small" style={{ marginLeft: 'auto' }}>
+            {shown.length} of {c.entries.length}
+          </span>
+        </div>
+        {shown.length === 0 ? (
+          <EmptyState icon="search" tone="gray" title="No leads here">
+            Try another filter.
+          </EmptyState>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Lead</th>
+                  <th>Status</th>
+                  <th className="num">Tries</th>
+                  <th>Outcome</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((e) => {
+                  const es = ENTRY_STATUS[e.status]
+                  const detail = entryDetail(e)
+                  return (
+                    <tr key={e.id} className="clickable" onClick={() => client && setOpenLead(e.lead_id)}>
+                      <td>
+                        <span className="cell-title" style={{ display: 'block' }}>
+                          {e.lead.name || e.lead.phone}
+                        </span>
+                        {e.lead.name && <span className="cell-sub mono">{e.lead.phone}</span>}
+                      </td>
+                      <td>
+                        <Badge tone={es.tone} dot>
+                          {es.label}
+                        </Badge>
+                      </td>
+                      <td className="num">
+                        {e.attempts}/{c.max_attempts}
+                      </td>
+                      <td>{e.outcome ? <Badge tone={OUTCOME[e.outcome].tone}>{OUTCOME[e.outcome].label}</Badge> : <span className="faint">–</span>}</td>
+                      <td className="muted small entry-detail" title={detail}>
+                        {detail || <span className="faint">–</span>}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {openLead && client && <LeadModal key={openLead} leadId={openLead} client={client} navigate={navigate} onClose={() => setOpenLead(null)} onChanged={() => setTick((n) => n + 1)} />}
+    </>
+  )
+}

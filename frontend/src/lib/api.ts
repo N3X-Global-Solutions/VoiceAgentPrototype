@@ -36,7 +36,10 @@ export type AgentConfig = {
   turn_detection: 'sarvam' | 'fast' // stored value; shown as "Robust" / "Fast"
   end_of_speech_ms: number | null
   important_words: string[]
+  capture_fields: CaptureField[] // details the after-call analysis captures
 }
+
+export type CaptureField = { name: string; description: string }
 
 export type Agent = {
   id: string
@@ -214,6 +217,182 @@ export type CallSession = {
   transcript: { role: 'user' | 'agent' | 'event'; text: string }[]
   latency_turns: LatencyTurn[]
   error: string
+  lead_id: string
+  campaign_id: string
+  analysis: CallAnalysis | null
+}
+
+export type LeadOutcome = 'interested' | 'not_interested' | 'callback' | 'do_not_call' | 'wrong_number' | 'no_decision'
+
+/** After-call analysis: filled in a few seconds after an answered call ends. */
+export type CallAnalysis = Partial<{ summary: string; outcome: LeadOutcome; callback_time: string; fields: Record<string, string>; at: string; error: string }>
+
+export type LeadStatus = 'new' | 'existing' | 'queued' | 'calling' | 'answered' | 'no_answer' | 'unreachable'
+export type LeadSource = 'manual' | 'csv' | 'inbound' | 'crm' | 'sheets' | 'webhook'
+
+export type Lead = {
+  id: string
+  client_id: string
+  phone: string
+  first_name: string
+  last_name: string
+  email: string
+  source: LeadSource
+  external_id: string
+  fields: Record<string, string>
+  status: LeadStatus
+  outcome: LeadOutcome | ''
+  summary: string
+  callback_time: string
+  do_not_call: boolean
+  notes: string
+  attempts: number
+  last_call_id: string
+  last_called_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type LeadInput = Pick<Lead, 'phone' | 'first_name' | 'last_name' | 'email' | 'notes' | 'fields'>
+
+export type LeadList = { items: Lead[]; total: number; counts: Record<LeadStatus | 'do_not_call', number> }
+
+export type ImportResult = { added: number; updated: number; skipped: number; errors: { row: number; reason: string }[] }
+
+export type CampaignStatus = 'scheduled' | 'running' | 'paused' | 'completed' | 'cancelled'
+export type EntryStatus = 'queued' | 'calling' | 'retry' | 'done' | 'unreachable' | 'skipped' | 'cancelled'
+
+export type Campaign = {
+  id: string
+  client_id: string
+  name: string
+  agent_id: string
+  line_id: string
+  agent_name: string
+  line_number: string
+  status: CampaignStatus
+  start_at: string | null
+  window_start: number // minutes after midnight, India time
+  window_end: number
+  days: number[] // 0 = Monday
+  always_on: boolean // keeps adding new leads as they arrive
+  max_concurrent: number
+  max_attempts: number
+  retry_gap_minutes: number
+  filters: { sources?: string[]; created_after?: string | null }
+  total: number
+  last_error: string
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  next_window_at: string | null // running but outside calling hours: when calls resume
+  stats: { by_status: Partial<Record<EntryStatus, number>>; outcomes: Partial<Record<LeadOutcome, number>> }
+}
+
+export type CampaignEntry = {
+  id: string
+  lead_id: string
+  status: EntryStatus
+  attempts: number
+  next_attempt_at: string | null
+  last_call_id: string
+  last_call_status: string
+  last_call_error: string
+  outcome: LeadOutcome | ''
+  updated_at: string
+  lead: { id: string; name: string; phone: string; summary: string }
+}
+
+export type CampaignInput = {
+  name: string
+  agent_id: string
+  line_id: string
+  sources: LeadSource[]
+  created_after: string | null
+  start_at: string | null
+  window_start: string
+  window_end: string
+  days: number[]
+  always_on: boolean
+  max_concurrent: number
+  max_attempts: number
+  retry_gap_minutes: number
+}
+
+export type CampaignPreview = {
+  matching: number
+  eligible: number
+  excluded: { already_called: number; existing: number; in_campaign: number; do_not_call: number }
+  sample: { id: string; name: string; phone: string }[]
+}
+
+export type KnowledgeDoc = {
+  id: string
+  client_id: string
+  title: string
+  kind: 'text' | 'file' | 'url'
+  source: string
+  content: string // a preview in lists; the full text from knowledgeDoc()
+  chars: number
+  all_agents: boolean
+  agent_ids: string[]
+  created_at: string
+  updated_at: string
+}
+
+export type KnowledgeList = {
+  items: KnowledgeDoc[]
+  agents: { agent_id: string; chars: number; mode: 'none' | 'prompt' | 'search' }[]
+  limits: { prompt_chars: number; doc_chars: number; client_chars: number }
+}
+
+export type IntegrationProvider = 'zoho_crm' | 'google_sheets' | 'google_calendar'
+
+/** A client's connection to Zoho CRM, Google Sheets or Google Calendar. Tokens never reach the browser. */
+export type Integration = {
+  id: string
+  client_id: string
+  provider: IntegrationProvider
+  name: string
+  status: 'connected' | 'error'
+  account: string
+  settings: Record<string, unknown>
+  sync_cursor: string
+  last_sync_at: string | null
+  last_sync_result: Partial<{ fetched: number; added: number; new: number; updated: number; no_phone: number; skipped: string }>
+  last_error: string
+  created_at: string
+  updated_at: string
+}
+
+export type IntegrationCard = { provider: IntegrationProvider; name: string; available: boolean; integration: Integration | null }
+
+export type SyncActivity = {
+  id: string
+  lead_id: string
+  lead_name: string
+  call_id: string
+  kind: 'call_result' | 'unreachable'
+  status: 'pending' | 'done' | 'failed'
+  attempts: number
+  message: string
+  created_at: string
+  updated_at: string
+}
+
+export type ZohoOptions = { statuses: string[]; fields: { api_name: string; label: string; type: string }[] }
+export type SheetOptions = { spreadsheet_id?: string; title: string; tabs: string[]; tab: string; headers: string[] }
+export type CalendarOptions = { calendars: { id: string; name: string; primary: boolean }[] }
+
+export type KnowledgeInput = {
+  kind: KnowledgeDoc['kind']
+  title: string
+  content?: string
+  filename?: string
+  data_base64?: string
+  url?: string
+  all_agents: boolean
+  agent_ids: string[]
 }
 
 export type CreditState = 'ok' | 'low' | 'empty'
@@ -322,9 +501,10 @@ export const api = {
   updateAgent: (id: string, name: string, config: AgentConfig) =>
     request<Agent>(`/api/agents/${id}`, { method: 'PUT', body: JSON.stringify({ name, config }) }),
   setInbound: (id: string) => request<{ inbound_agent_id: string }>(`/api/agents/${id}/inbound`, { method: 'PUT' }),
-  chat: (id: string, messages: { role: string; content: string }[]) =>
+  chat: (id: string, messages: Record<string, unknown>[]) =>
     request<{
       reply: string
+      messages: Record<string, unknown>[] // this turn's tool calls, results and reply, to send back next turn
       latency_ms: number
       cost_inr: number | null
       ended: boolean
@@ -354,6 +534,42 @@ export const api = {
   deleteCredit: (id: string) => request<void>(`/api/usage/credits/${id}`, { method: 'DELETE' }),
   setCreditAlert: (provider: string, below_inr: number | null) =>
     request<{ below_inr: number | null }>(`/api/usage/alerts/${provider}`, { method: 'PUT', body: JSON.stringify({ below_inr }) }),
+  leads: (clientId: string, params: { status?: string; source?: string; q?: string; limit?: number; offset?: number } = {}) => {
+    const query = new URLSearchParams({ client_id: clientId })
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') query.set(k, String(v))
+    return request<LeadList>(`/api/leads?${query}`)
+  },
+  lead: (id: string) => request<Lead & { calls: CallSession[] }>(`/api/leads/${id}`),
+  addLead: (clientId: string, lead: LeadInput) => request<Lead>(`/api/clients/${clientId}/leads`, { method: 'POST', body: JSON.stringify(lead) }),
+  importLeads: (clientId: string, rows: LeadInput[]) =>
+    request<ImportResult>(`/api/clients/${clientId}/leads/import`, { method: 'POST', body: JSON.stringify({ rows, update_existing: true }) }),
+  updateLead: (id: string, lead: LeadInput & { do_not_call: boolean }) => request<Lead>(`/api/leads/${id}`, { method: 'PUT', body: JSON.stringify(lead) }),
+  resetLead: (id: string) => request<Lead>(`/api/leads/${id}/reset`, { method: 'POST' }),
+  deleteLead: (id: string) => request<void>(`/api/leads/${id}`, { method: 'DELETE' }),
+  callLead: (id: string, agent_id: string, line_id: string) =>
+    request<{ call_session_id: string }>(`/api/leads/${id}/call`, { method: 'POST', body: JSON.stringify({ agent_id, line_id }) }),
+  campaigns: (clientId: string) => request<Campaign[]>(`/api/campaigns?client_id=${encodeURIComponent(clientId)}`),
+  campaign: (id: string) => request<Campaign & { entries: CampaignEntry[] }>(`/api/campaigns/${id}`),
+  previewCampaign: (clientId: string, filters: { sources: LeadSource[]; created_after: string | null }) =>
+    request<CampaignPreview>(`/api/clients/${clientId}/campaigns/preview`, { method: 'POST', body: JSON.stringify(filters) }),
+  createCampaign: (clientId: string, campaign: CampaignInput) =>
+    request<Campaign>(`/api/clients/${clientId}/campaigns`, { method: 'POST', body: JSON.stringify(campaign) }),
+  campaignAction: (id: string, action: 'pause' | 'resume' | 'cancel') => request<Campaign>(`/api/campaigns/${id}/${action}`, { method: 'POST' }),
+  knowledge: (clientId: string) => request<KnowledgeList>(`/api/knowledge?client_id=${encodeURIComponent(clientId)}`),
+  knowledgeDoc: (id: string) => request<KnowledgeDoc>(`/api/knowledge/${id}`),
+  addKnowledge: (clientId: string, doc: KnowledgeInput) => request<KnowledgeDoc>(`/api/clients/${clientId}/knowledge`, { method: 'POST', body: JSON.stringify(doc) }),
+  updateKnowledge: (id: string, doc: { title: string; content: string; all_agents: boolean; agent_ids: string[] }) =>
+    request<KnowledgeDoc>(`/api/knowledge/${id}`, { method: 'PUT', body: JSON.stringify(doc) }),
+  deleteKnowledge: (id: string) => request<void>(`/api/knowledge/${id}`, { method: 'DELETE' }),
+  integrations: (clientId: string) => request<IntegrationCard[]>(`/api/integrations?client_id=${encodeURIComponent(clientId)}`),
+  connectIntegration: (provider: IntegrationProvider, clientId: string) =>
+    request<{ url: string }>(`/api/integrations/${provider}/connect`, { method: 'POST', body: JSON.stringify({ client_id: clientId }) }),
+  integrationOptions: <T,>(id: string, params: { spreadsheet?: string; tab?: string } = {}) =>
+    request<T>(`/api/integrations/${id}/options?${new URLSearchParams(Object.entries(params).filter(([, v]) => v) as [string, string][])}`),
+  updateIntegration: (id: string, settings: Record<string, unknown>) => request<Integration>(`/api/integrations/${id}`, { method: 'PUT', body: JSON.stringify(settings) }),
+  syncIntegration: (id: string) => request<{ result: Integration['last_sync_result']; integration: Integration }>(`/api/integrations/${id}/sync`, { method: 'POST' }),
+  integrationActivity: (id: string) => request<SyncActivity[]>(`/api/integrations/${id}/activity`),
+  disconnectIntegration: (id: string) => request<void>(`/api/integrations/${id}`, { method: 'DELETE' }),
   calls: (agentId?: string, limit = 50) =>
     request<CallSession[]>(`/api/calls?limit=${limit}${agentId ? `&agent_id=${encodeURIComponent(agentId)}` : ''}`),
 }

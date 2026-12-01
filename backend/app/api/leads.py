@@ -1,0 +1,227 @@
+"""Leads: the people a client's agents call. Added by hand, imported from CSV, or inbound callers
+(later also synced from the client's CRM). Phone number is the key: one lead per number per client."""
+
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, or_
+from sqlmodel import Session, select
+
+from app.api.deps import agent_or_404, call_out, client_or_404, line_or_404, require_provider_keys
+from app.core.db import CallSession, CampaignEntry, Lead, get_session
+from app.core.security import Principal, principal
+from app.outreach.leads import LEAD_STATUSES, field_key, mark_calling, normalize_phone, now
+from app.telephony.outbound import place_call
+
+router = APIRouter(tags=["leads"])
+
+MAX_IMPORT_ROWS = 5000
+
+
+class LeadIn(BaseModel):
+    phone: str = Field(max_length=40)
+    first_name: str = Field(default="", max_length=80)
+    last_name: str = Field(default="", max_length=80)
+    email: str = Field(default="", max_length=200)
+    notes: str = Field(default="", max_length=2000)
+    fields: dict[str, str] = Field(default_factory=dict)
+
+
+class LeadUpdate(LeadIn):
+    do_not_call: bool = False
+
+
+class ImportIn(BaseModel):
+    rows: list[LeadIn] = Field(max_length=MAX_IMPORT_ROWS)
+    update_existing: bool = True  # fill in names/fields of leads already there (status is kept)
+
+
+class CallLeadIn(BaseModel):
+    agent_id: str
+    line_id: str
+
+
+def _clean_fields(values: dict[str, str]) -> dict[str, str]:
+    out = {}
+    for name, value in list(values.items())[:40]:
+        key, text = field_key(name), str(value).strip()[:500]
+        if key and text:
+            out[key] = text
+    return out
+
+
+def lead_out(lead: Lead) -> dict:
+    return lead.model_dump()
+
+
+def _lead_or_404(db: Session, lead_id: str, who: Principal) -> Lead:
+    lead = db.get(Lead, lead_id)
+    if lead is None or not (who.is_admin or who.client_id == lead.client_id):
+        raise HTTPException(404, "Lead not found")
+    return lead
+
+
+@router.get("/api/leads")
+def list_leads(
+    client_id: str,
+    status: str = "",
+    source: str = "",
+    q: str = "",
+    limit: int = 200,
+    offset: int = 0,
+    who: Principal = Depends(principal),
+    db: Session = Depends(get_session),
+):
+    client_or_404(db, who, client_id)
+    base = select(Lead).where(Lead.client_id == client_id)
+    if source:
+        base = base.where(Lead.source == source)
+    if q.strip():
+        term = f"%{q.strip()}%"
+        base = base.where(or_(Lead.first_name.ilike(term), Lead.last_name.ilike(term), Lead.phone.ilike(term), Lead.email.ilike(term)))
+    # Counts per status for the filter chips (before the status filter itself).
+    matching = base.subquery()
+    counts = dict(db.exec(select(matching.c.status, func.count()).group_by(matching.c.status)).all())
+    dnc = db.exec(select(func.count()).select_from(matching).where(matching.c.do_not_call.is_(True))).one()
+    query = base
+    if status == "do_not_call":
+        query = query.where(Lead.do_not_call.is_(True))
+    elif status:
+        query = query.where(Lead.status == status)
+    total = db.exec(select(func.count()).select_from(query.subquery())).one()
+    rows = db.exec(query.order_by(Lead.created_at.desc()).offset(max(0, offset)).limit(max(1, min(limit, 500)))).all()
+    return {"items": [lead_out(x) for x in rows], "total": total, "counts": {**{s: counts.get(s, 0) for s in LEAD_STATUSES}, "do_not_call": dnc}}
+
+
+@router.post("/api/clients/{client_id}/leads", status_code=201)
+def add_lead(client_id: str, body: LeadIn, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    client_or_404(db, who, client_id)
+    phone = normalize_phone(body.phone)
+    if not phone:
+        raise HTTPException(422, "Enter a valid phone number, e.g. 98765 43210 or +91 98765 43210.")
+    if db.exec(select(Lead).where(Lead.client_id == client_id, Lead.phone == phone)).first():
+        raise HTTPException(409, f"{phone} is already a lead.")
+    lead = Lead(
+        client_id=client_id,
+        phone=phone,
+        first_name=body.first_name.strip(),
+        last_name=body.last_name.strip(),
+        email=body.email.strip(),
+        notes=body.notes.strip(),
+        fields=_clean_fields(body.fields),
+        source="manual",
+    )
+    db.add(lead)
+    db.commit()
+    db.refresh(lead)
+    return lead_out(lead)
+
+
+@router.post("/api/clients/{client_id}/leads/import")
+def import_leads(client_id: str, body: ImportIn, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """Add CSV rows as leads. A number already there is updated (names, email, fields) but keeps its
+    status and history, so an old lead never comes back as new."""
+    client_or_404(db, who, client_id)
+    existing = {x.phone: x for x in db.exec(select(Lead).where(Lead.client_id == client_id)).all()}
+    added = updated = 0
+    errors: list[dict] = []
+    seen: set[str] = set()
+    stamp = now()
+    for i, row in enumerate(body.rows, start=1):
+        phone = normalize_phone(row.phone)
+        if not phone:
+            errors.append({"row": i, "reason": f"Not a valid phone number: {row.phone!r}"})
+            continue
+        if phone in seen:
+            errors.append({"row": i, "reason": f"{phone} appears twice in the file"})
+            continue
+        seen.add(phone)
+        fields = _clean_fields(row.fields)
+        lead = existing.get(phone)
+        if lead is None:
+            db.add(Lead(client_id=client_id, phone=phone, first_name=row.first_name.strip(), last_name=row.last_name.strip(), email=row.email.strip(), notes=row.notes.strip(), fields=fields, source="csv"))
+            added += 1
+        elif body.update_existing:
+            lead.first_name = row.first_name.strip() or lead.first_name
+            lead.last_name = row.last_name.strip() or lead.last_name
+            lead.email = row.email.strip() or lead.email
+            lead.fields = {**(lead.fields or {}), **fields}
+            lead.updated_at = stamp
+            db.add(lead)
+            updated += 1
+        else:
+            errors.append({"row": i, "reason": f"{phone} is already a lead"})
+    db.commit()
+    return {"added": added, "updated": updated, "skipped": len(errors), "errors": errors[:50]}
+
+
+@router.get("/api/leads/{lead_id}")
+def get_lead(lead_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    lead = _lead_or_404(db, lead_id, who)
+    calls = db.exec(select(CallSession).where(CallSession.lead_id == lead.id).order_by(CallSession.started_at.desc()).limit(50)).all()
+    return {**lead_out(lead), "calls": [call_out(c, who) for c in calls]}
+
+
+@router.put("/api/leads/{lead_id}")
+def update_lead(lead_id: str, body: LeadUpdate, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    lead = _lead_or_404(db, lead_id, who)
+    phone = normalize_phone(body.phone)
+    if not phone:
+        raise HTTPException(422, "Enter a valid phone number.")
+    if phone != lead.phone and db.exec(select(Lead).where(Lead.client_id == lead.client_id, Lead.phone == phone)).first():
+        raise HTTPException(409, f"{phone} is already another lead.")
+    lead.phone = phone
+    lead.first_name = body.first_name.strip()
+    lead.last_name = body.last_name.strip()
+    lead.email = body.email.strip()
+    lead.notes = body.notes.strip()
+    lead.fields = _clean_fields(body.fields)
+    lead.do_not_call = body.do_not_call
+    lead.updated_at = now()
+    db.add(lead)
+    db.commit()
+    db.refresh(lead)
+    return lead_out(lead)
+
+
+@router.post("/api/leads/{lead_id}/reset")
+def reset_lead(lead_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """Make an old lead "new" again, so the next campaign calls it. History is kept."""
+    lead = _lead_or_404(db, lead_id, who)
+    if lead.status in ("queued", "calling"):
+        raise HTTPException(409, "This lead is in a running campaign or on a call right now.")
+    lead.status = "new"
+    lead.updated_at = now()
+    db.add(lead)
+    db.commit()
+    db.refresh(lead)
+    return lead_out(lead)
+
+
+@router.delete("/api/leads/{lead_id}", status_code=204)
+def delete_lead(lead_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    lead = _lead_or_404(db, lead_id, who)
+    if lead.status == "calling":
+        raise HTTPException(409, "This lead is on a call right now.")
+    db.exec(delete(CampaignEntry).where(CampaignEntry.lead_id == lead.id, CampaignEntry.status.in_(("queued", "retry"))))
+    db.delete(lead)  # its calls stay in the call logs
+    db.commit()
+
+
+@router.post("/api/leads/{lead_id}/call")
+async def call_lead(lead_id: str, body: CallLeadIn, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """Call one lead now, outside any campaign."""
+    lead = _lead_or_404(db, lead_id, who)
+    if lead.do_not_call:
+        raise HTTPException(409, "This lead is marked do not call.")
+    if lead.status in ("queued", "calling"):
+        raise HTTPException(409, "This lead is in a running campaign or already on a call.")
+    agent = agent_or_404(db, body.agent_id, who)
+    line = line_or_404(db, body.line_id, who)
+    if agent.client_id != lead.client_id or line.client_id != lead.client_id:
+        raise HTTPException(404, "Pick an agent and a number of this lead's client.")
+    require_provider_keys(agent, who)
+    call = await place_call(db, agent, lead.phone, line=line, lead_id=lead.id)
+    mark_calling(db, lead, call)
+    return {"call_session_id": call.id, "started_at": datetime.isoformat(call.started_at)}

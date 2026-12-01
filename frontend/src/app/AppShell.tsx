@@ -6,7 +6,11 @@ import { AgentsPage } from '@/features/agents/AgentsPage'
 import { AgentWorkspace } from '@/features/agents/AgentWorkspace'
 import { NewAgentPage } from '@/features/agents/NewAgentPage'
 import { CallLogsPage } from '@/features/calls/CallLogsPage'
+import { CampaignsPage } from '@/features/campaigns/CampaignsPage'
 import { ClientsPage } from '@/features/clients/ClientsPage'
+import { IntegrationsPage } from '@/features/integrations/IntegrationsPage'
+import { KnowledgePage } from '@/features/knowledge/KnowledgePage'
+import { LeadsPage } from '@/features/leads/LeadsPage'
 import { NumbersPage } from '@/features/numbers/NumbersPage'
 import { OnboardClientPage } from '@/features/onboarding/OnboardClientPage'
 import { AdminOverviewPage } from '@/features/overview/AdminOverviewPage'
@@ -30,28 +34,62 @@ function readPinned() {
 }
 
 type NavItem = { page: View['page']; label: string; icon: IconName }
+type NavGroup = { label: string; items: NavItem[] }
 
 // The administrator manages every client; a client login sees only its own workspace.
-const ADMIN_NAV: NavItem[] = [
-  { page: 'overview', label: 'Overview', icon: 'grid' },
-  { page: 'clients', label: 'Clients', icon: 'users' },
-  { page: 'agents', label: 'Agents', icon: 'bot' },
-  { page: 'calls', label: 'Call logs', icon: 'history' },
-  { page: 'usage', label: 'Usage & credits', icon: 'coins' },
+const ADMIN_NAV: NavGroup[] = [
+  {
+    label: 'Platform',
+    items: [
+      { page: 'overview', label: 'Overview', icon: 'grid' },
+      { page: 'clients', label: 'Clients', icon: 'users' },
+      { page: 'agents', label: 'Agents', icon: 'bot' },
+    ],
+  },
+  {
+    label: 'Monitoring',
+    items: [
+      { page: 'calls', label: 'Call logs', icon: 'history' },
+      { page: 'usage', label: 'Usage & credits', icon: 'coins' },
+    ],
+  },
 ]
 
-const CLIENT_NAV: NavItem[] = [
-  { page: 'overview', label: 'Overview', icon: 'grid' },
-  { page: 'agents', label: 'Agents', icon: 'bot' },
-  { page: 'numbers', label: 'Phone numbers', icon: 'phone' },
-  { page: 'calls', label: 'Call logs', icon: 'history' },
+const CLIENT_NAV: NavGroup[] = [
+  {
+    label: 'Workspace',
+    items: [
+      { page: 'overview', label: 'Overview', icon: 'grid' },
+      { page: 'agents', label: 'Agents', icon: 'bot' },
+      { page: 'knowledge', label: 'Knowledge base', icon: 'book' },
+    ],
+  },
+  {
+    label: 'Outreach',
+    items: [
+      { page: 'leads', label: 'Leads', icon: 'idCard' },
+      { page: 'campaigns', label: 'Campaigns', icon: 'megaphone' },
+    ],
+  },
+  {
+    label: 'Calls',
+    items: [
+      { page: 'numbers', label: 'Phone numbers', icon: 'phone' },
+      { page: 'calls', label: 'Call logs', icon: 'history' },
+    ],
+  },
+  {
+    label: 'Connect',
+    items: [{ page: 'integrations', label: 'Integrations', icon: 'link' }],
+  },
 ]
 
 /** Signed-in console: sidebar, top bar, and the page for the current URL hash. */
 export function AppShell({ onSignOut }: { onSignOut: () => void }) {
   const { me, isAdmin } = useSession()
   const email = me.email
-  const NAV = isAdmin ? ADMIN_NAV : CLIENT_NAV
+  const NAV_GROUPS = isAdmin ? ADMIN_NAV : CLIENT_NAV
+  const NAV = NAV_GROUPS.flatMap((g) => g.items)
   const [view, setViewState] = useState<View>(() => allowedView(viewFromHash(), me.role))
   const [catalog, setCatalog] = useState<Catalog | null>(null)
   const [health, setHealth] = useState<Health | null>(null)
@@ -145,6 +183,8 @@ export function AppShell({ onSignOut }: { onSignOut: () => void }) {
         ? [{ label: 'Agents', to: { page: 'agents' } }, { label: 'Create agent' }]
         : view.page === 'onboard'
           ? [{ label: 'Clients', to: { page: 'clients' } }, { label: 'Onboard client' }]
+          : view.page === 'campaigns' && view.campaignId
+            ? [{ label: 'Campaigns', to: { page: 'campaigns' } }, { label: 'Campaign' }]
           : [{ label: view.page === 'settings' ? 'Settings' : (NAV.find((n) => n.page === view.page)?.label ?? 'Overview') }]
 
   let content: ReactNode
@@ -162,6 +202,14 @@ export function AppShell({ onSignOut }: { onSignOut: () => void }) {
     )
   } else if (view.page === 'onboard') {
     content = <OnboardClientPage clients={list} catalog={catalog} health={health} navigate={navigate} onCreated={reload} />
+  } else if (view.page === 'leads') {
+    content = <LeadsPage clients={list} navigate={navigate} />
+  } else if (view.page === 'campaigns') {
+    content = <CampaignsPage key={view.campaignId ?? 'list'} clients={list} navigate={navigate} campaignId={view.campaignId} />
+  } else if (view.page === 'integrations') {
+    content = <IntegrationsPage clients={list} notice={view.notice} navigate={navigate} />
+  } else if (view.page === 'knowledge') {
+    content = <KnowledgePage clients={list} />
   } else if (view.page === 'numbers') {
     content = <NumbersPage client={list[0]} health={health} onChanged={reload} />
   } else if (view.page === 'agents') {
@@ -277,8 +325,11 @@ export function AppShell({ onSignOut }: { onSignOut: () => void }) {
         )}
 
         <nav className="nav">
-          <span className="nav-label side-label">{isAdmin ? 'Platform' : 'Workspace'}</span>
-          {NAV.map((n) => (
+          {NAV_GROUPS.map((group) => [
+            <span key={group.label} className="nav-label side-label">
+              {group.label}
+            </span>,
+            ...group.items.map((n) => (
             <button
               key={n.page}
               className={`nav-item${activeNav === n.page ? ' active' : ''}`}
@@ -295,7 +346,8 @@ export function AppShell({ onSignOut }: { onSignOut: () => void }) {
                 <span className={`nav-alert tone-${lowCredits}`} title={lowCredits === 'red' ? 'A provider is out of credit' : 'A provider is low on credit'} />
               )}
             </button>
-          ))}
+            )),
+          ])}
           <span className="nav-label side-label">Account</span>
           <button
             className={`nav-item${view.page === 'settings' ? ' active' : ''}`}

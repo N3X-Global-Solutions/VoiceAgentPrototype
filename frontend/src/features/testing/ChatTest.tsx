@@ -6,10 +6,13 @@ import { api, type Agent } from '@/lib/api'
 import { useAutoScroll } from './useAutoScroll'
 
 type ChatMessage = { role: 'user' | 'assistant'; content: string; meta?: string; tools?: string[] }
+/** What the model saw: replies plus tool calls and results, sent back each turn like a real call keeps them. */
+type ModelMessage = Record<string, unknown>
 
 /** Text chat against the same prompt and tools as a call, without audio. */
 export function ChatTest({ agent }: { agent: Agent }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [context, setContext] = useState<ModelMessage[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -26,7 +29,9 @@ export function ChatTest({ agent }: { agent: Agent }) {
     setBusy(true)
     setError('')
     try {
-      const res = await api.chat(agent.id, next.map(({ role, content }) => ({ role, content })))
+      const sent = [...context, { role: 'user', content: text }]
+      const res = await api.chat(agent.id, sent)
+      setContext([...sent, ...res.messages])
       setSpent((s) => s + (res.cost_inr ?? 0))
       setMessages([
         ...next,
@@ -88,7 +93,15 @@ export function ChatTest({ agent }: { agent: Agent }) {
         <button className="btn btn-primary btn-icon" onClick={send} disabled={busy || !input.trim()} title="Send" aria-label="Send">
           <Icon name="send" />
         </button>
-        <button className="btn btn-secondary btn-icon" onClick={() => setMessages([])} title="Reset conversation" aria-label="Reset conversation">
+        <button
+          className="btn btn-secondary btn-icon"
+          onClick={() => {
+            setMessages([])
+            setContext([])
+          }}
+          title="Reset conversation"
+          aria-label="Reset conversation"
+        >
           <Icon name="history" />
         </button>
       </div>

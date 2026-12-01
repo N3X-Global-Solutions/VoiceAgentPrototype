@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import JSON, Column, inspect, text
+from sqlalchemy import JSON, Column, UniqueConstraint, inspect, text
 from sqlmodel import Field, Session, SQLModel, create_engine
 
 from app.core.config import DATABASE_URL
@@ -90,8 +90,10 @@ class CallSession(SQLModel, table=True):
     direction: str = "inbound"  # inbound | outbound
     phone_number: str = ""
     line_id: str = ""  # the client's PhoneLine the call used; "" = the workspace number from .env
+    lead_id: str = Field(default="", index=True)  # the Lead this call was with, if known
+    campaign_id: str = Field(default="", index=True)  # the Campaign that placed it, if any
     provider_call_id: str = ""
-    status: str = "active"  # active | completed | failed
+    status: str = "active"  # dialing | active | completed | failed | no_answer | busy
     started_at: datetime = Field(default_factory=_now)
     ended_at: datetime | None = None
     duration_secs: float = 0
@@ -113,6 +115,141 @@ class CallSession(SQLModel, table=True):
     transcript: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     latency_turns: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     error: str = ""
+    # After-call extraction (app.outreach.analysis): {summary, outcome, callback_time, fields, at}.
+    analysis: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=True))
+
+
+class Lead(SQLModel, table=True):
+    """A person a client's agents can call: imported from CSV, added by hand, or an inbound caller.
+    Later also synced from the client's CRM (source "crm", with its record id in external_id)."""
+
+    __table_args__ = (UniqueConstraint("client_id", "phone", name="uq_lead_client_phone"),)
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(foreign_key="client.id", index=True)
+    phone: str = Field(index=True)  # E.164, e.g. +919876543210: the key leads are matched on
+    first_name: str = ""
+    last_name: str = ""
+    email: str = ""
+    source: str = "manual"  # manual | csv | inbound | crm | sheets | webhook
+    external_id: str = ""  # the lead's id in the source system (CRM), for syncing back later
+    fields: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))  # custom fields
+    # new (never called) | existing (already in the CRM/sheet when it was connected: not called
+    # automatically) | queued | calling | answered | no_answer | unreachable
+    status: str = Field(default="new", index=True)
+    # From the last answered call's analysis: interested | not_interested | callback | do_not_call |
+    # wrong_number | no_decision ("" until a call is answered).
+    outcome: str = ""
+    summary: str = ""
+    callback_time: str = ""
+    do_not_call: bool = False
+    notes: str = ""
+    attempts: int = 0  # calls placed to this lead, all campaigns and manual calls together
+    last_call_id: str = ""
+    last_called_at: datetime | None = None
+    created_at: datetime = Field(default_factory=_now, index=True)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class Campaign(SQLModel, table=True):
+    """Calls a fixed list of a client's new leads with one agent from one of the client's numbers,
+    inside a daily calling window, a few at a time, retrying no-answers (app.outreach.campaigns)."""
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(foreign_key="client.id", index=True)
+    name: str
+    agent_id: str
+    line_id: str
+    status: str = Field(default="running", index=True)  # scheduled | running | paused | completed | cancelled
+    start_at: datetime | None = None  # None = as soon as it's created
+    # Calling window in India time (IST), as minutes after midnight, and the days it runs (0 = Monday).
+    window_start: int = 9 * 60
+    window_end: int = 21 * 60
+    days: list = Field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6], sa_column=Column(JSON, nullable=False))
+    # Always on: keeps adding new leads as they arrive (CRM, sheet, imports) instead of a fixed list.
+    always_on: bool = False
+    max_concurrent: int = 2
+    max_attempts: int = 3  # calls per lead, including the first
+    retry_gap_minutes: int = 120
+    filters: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))  # how the leads were chosen
+    total: int = 0
+    fail_streak: int = 0  # dial errors in a row; 3 pauses the campaign
+    last_error: str = ""
+    created_at: datetime = Field(default_factory=_now)
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class CampaignEntry(SQLModel, table=True):
+    """One lead in one campaign."""
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    campaign_id: str = Field(foreign_key="campaign.id", index=True)
+    lead_id: str = Field(index=True)
+    # queued | calling | retry | done (answered) | unreachable | skipped | cancelled
+    status: str = Field(default="queued", index=True)
+    attempts: int = 0
+    next_attempt_at: datetime | None = None
+    last_call_id: str = Field(default="", index=True)
+    outcome: str = ""
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class KnowledgeDoc(SQLModel, table=True):
+    """Text an agent can answer from: written, uploaded (PDF, Word, text) or read from a web page."""
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(foreign_key="client.id", index=True)
+    title: str
+    kind: str = "text"  # text | file | url
+    source: str = ""  # file name or URL
+    content: str = ""
+    chars: int = 0
+    all_agents: bool = True  # False = only the agents in agent_ids
+    agent_ids: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class Integration(SQLModel, table=True):
+    """A client's connection to an outside tool (app.integrations): Zoho CRM, Google Sheets or
+    Google Calendar. One per provider per client. OAuth tokens are encrypted (app.core.crypto)."""
+
+    __table_args__ = (UniqueConstraint("client_id", "provider", name="uq_integration_client_provider"),)
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(foreign_key="client.id", index=True)
+    provider: str  # zoho_crm | google_sheets | google_calendar
+    status: str = "connected"  # connected | error
+    account: str = ""  # who is connected: Zoho organisation, Google email
+    # Provider settings (non-secret): Zoho api/accounts domains, which statuses mean "new",
+    # outcome -> status mapping; sheet id and columns; calendar id and booking hours...
+    settings: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    secrets: str = ""  # encrypted {refresh_token, access_token, expires_at}
+    sync_cursor: str = ""  # where the last import stopped (e.g. Zoho Modified_Time)
+    last_sync_at: datetime | None = None
+    last_sync_result: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    last_error: str = ""
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class SyncJob(SQLModel, table=True):
+    """A call result to write back to a lead's CRM or sheet. Kept in the database, so a restart or a
+    provider outage doesn't lose it; retried a few times (app.integrations.sync)."""
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(index=True)
+    integration_id: str = Field(index=True)
+    lead_id: str = ""
+    call_id: str = ""
+    kind: str = "call_result"  # call_result (answered, analysed) | unreachable
+    status: str = Field(default="pending", index=True)  # pending | done | failed
+    attempts: int = 0
+    next_at: datetime = Field(default_factory=_now)
+    message: str = ""  # what was written, or why it failed
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
 
 
 class UsageCharge(SQLModel, table=True):
@@ -122,7 +259,7 @@ class UsageCharge(SQLModel, table=True):
     at: datetime = Field(default_factory=_now, index=True)
     provider: str = Field(index=True)
     part: str = "llm"
-    source: str = "chat"  # chat | translate
+    source: str = "chat"  # chat | translate | analysis
     agent_id: str = ""
     amount_inr: float = 0
     input_tokens: int = 0
@@ -157,6 +294,12 @@ def init_db() -> None:
     _add_missing_columns()
     with engine.begin() as conn:  # columns added above are NULL in existing rows
         conn.execute(text("UPDATE client SET contact_email = '' WHERE contact_email IS NULL"))
+        conn.execute(text("UPDATE callsession SET lead_id = '' WHERE lead_id IS NULL"))
+        conn.execute(text("UPDATE callsession SET campaign_id = '' WHERE campaign_id IS NULL"))
+        conn.execute(text("UPDATE campaign SET always_on = 0 WHERE always_on IS NULL"))
+        # create_all() doesn't add indexes to tables that already existed.
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_callsession_lead_id ON callsession (lead_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_callsession_campaign_id ON callsession (campaign_id)"))
 
 
 def _add_missing_columns() -> None:

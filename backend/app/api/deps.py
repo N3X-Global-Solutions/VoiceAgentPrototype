@@ -11,6 +11,7 @@ from app.agents.models import AgentConfig
 from app.core import accounts
 from app.core.db import Agent, CallSession, Client, PhoneLine
 from app.core.security import Principal
+from app.providers.factory import missing_keys_message
 from app.telephony.lines import line_out
 
 # Fields of a call that only the administrator sees: provider cost and which providers ran it.
@@ -50,6 +51,15 @@ def call_out(call: CallSession, who: Principal) -> dict | CallSession:
     for key in ADMIN_ONLY_CALL_FIELDS:
         data[key] = None
     return data
+
+
+def require_provider_keys(agent: Agent, who: Principal) -> None:
+    """Refuse a call up front if the agent's providers have no API key, instead of a silent call."""
+    message = missing_keys_message(AgentConfig.model_validate(agent.config))
+    if message:
+        if not who.is_admin:  # clients don't see provider names or server settings
+            message = "Calls with this agent aren't available right now. Contact your administrator."
+        raise HTTPException(400, message)
 
 
 def agent_out(agent: Agent) -> dict:

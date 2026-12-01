@@ -22,6 +22,13 @@ class HttpTool(BaseModel):
     timeout_secs: float = Field(default=8.0, ge=1, le=30)
 
 
+class CaptureField(BaseModel):
+    """A detail the after-call analysis pulls out of the conversation, e.g. budget or preferred area."""
+
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")
+    description: str = Field(default="", max_length=300)
+
+
 class AgentConfig(BaseModel):
     greeting: str = "Hello! How can I help you today?"
     instructions: str = (
@@ -52,6 +59,24 @@ class AgentConfig(BaseModel):
     end_of_speech_ms: int | None = Field(default=None, ge=150, le=2000)
     # Names/brands/terms the speech recognizer should favour (Saaras v4 keyterms).
     important_words: list[str] = Field(default_factory=list, max_length=50)
+    # Details the after-call analysis captures from each answered call (besides summary and outcome).
+    capture_fields: list[CaptureField] = Field(default_factory=list, max_length=15)
+
+    @field_validator("capture_fields", mode="before")
+    @classmethod
+    def _drop_blank_capture_fields(cls, fields):
+        """Rows left empty in the editor are ignored rather than rejected."""
+        if isinstance(fields, list):
+            return [f for f in fields if not isinstance(f, dict) or str(f.get("name", "")).strip()]
+        return fields
+
+    @field_validator("capture_fields")
+    @classmethod
+    def _unique_capture_fields(cls, fields: list[CaptureField]) -> list[CaptureField]:
+        names = [f.name for f in fields]
+        if len(names) != len(set(names)):
+            raise ValueError("Each captured detail needs a different name")
+        return fields
 
     @field_validator("important_words")
     @classmethod

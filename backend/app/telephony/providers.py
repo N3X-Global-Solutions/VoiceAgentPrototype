@@ -65,7 +65,7 @@ def twilio_stream_twiml(agent_id: str, call_session_id: str = "") -> str:
     )
 
 
-async def dial_twilio(to_number: str, agent_id: str, call_session_id: str) -> str:
+async def dial_twilio(to_number: str, agent_id: str, call_session_id: str, status_url: str = "") -> str:
     if not config.twilio_configured():
         raise HTTPException(400, "Twilio is not configured. Set TWILIO_* values in .env")
     from twilio.rest import Client as TwilioClient
@@ -74,11 +74,13 @@ async def dial_twilio(to_number: str, agent_id: str, call_session_id: str) -> st
 
     def _create() -> str:
         client = TwilioClient(config.TWILIO_ACCOUNT_SID, config.TWILIO_AUTH_TOKEN)
+        extra = {"status_callback": status_url, "status_callback_event": ["completed"], "status_callback_method": "POST"} if status_url else {}
         call = client.calls.create(
             to=to_number,
             from_=config.TWILIO_PHONE_NUMBER,
             twiml=twiml,
             time_limit=config.MAX_CALL_SECONDS_CAP,
+            **extra,
         )
         return call.sid
 
@@ -88,7 +90,7 @@ async def dial_twilio(to_number: str, agent_id: str, call_session_id: str) -> st
         raise HTTPException(502, f"Twilio rejected the call: {e}") from e
 
 
-async def dial_exotel(to_number: str, agent_id: str, call_session_id: str) -> str:
+async def dial_exotel(to_number: str, agent_id: str, call_session_id: str, status_url: str = "") -> str:
     """Dial from the workspace ExoPhone in .env."""
     if not config.exotel_configured():
         raise HTTPException(400, "Exotel is not configured. Set EXOTEL_* values in .env")
@@ -100,11 +102,12 @@ async def dial_exotel(to_number: str, agent_id: str, call_session_id: str) -> st
         flow_app_id=config.EXOTEL_FLOW_APP_ID,
         to_number=to_number,
         call_session_id=call_session_id,
+        status_url=status_url,
         remember=lambda: remember_exotel_call(to_number, agent_id, call_session_id),
     )
 
 
-async def dial_line(line: PhoneLine, to_number: str, agent_id: str, call_session_id: str) -> str:
+async def dial_line(line: PhoneLine, to_number: str, agent_id: str, call_session_id: str, status_url: str = "") -> str:
     """Dial from a client's own number, with their account's credentials."""
     secrets = lines.secrets_of(line)
     if line.provider == "exotel":
@@ -121,35 +124,50 @@ async def dial_line(line: PhoneLine, to_number: str, agent_id: str, call_session
             flow_app_id=s["flow_app_id"],
             to_number=to_number,
             call_session_id=call_session_id,
+            status_url=status_url,
             remember=lambda: remember_exotel_call(to_number, agent_id, call_session_id, line.id),
         )
-    return await _plivo_call(line, secrets, to_number, agent_id, call_session_id)
+    return await _plivo_call(line, secrets, to_number, agent_id, call_session_id, status_url)
 
 
 async def _exotel_connect(
-    *, host, account_sid, auth, caller_id, flow_app_id, to_number, call_session_id, remember
+    *, host, account_sid, auth, caller_id, flow_app_id, to_number, call_session_id, remember, status_url=""
 ) -> str:
     url = f"https://{host}/v1/Accounts/{account_sid}/Calls/connect.json"
     flow_url = f"http://my.exotel.com/{account_sid}/exoml/start_voice/{flow_app_id}"
     remember()
+    data = {
+        "From": to_number,
+        "CallerId": caller_id,
+        "Url": flow_url,
+        "TimeLimit": str(config.MAX_CALL_SECONDS_CAP),
+        "CustomField": call_session_id,
+    }
+    if status_url:  # Exotel reports the final status (completed, busy, no-answer, failed) here
+        data["StatusCallback"] = status_url
+        data["StatusCallbackEvents[0]"] = "terminal"
     async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.post(
-            url,
-            auth=auth,
-            data={
-                "From": to_number,
-                "CallerId": caller_id,
-                "Url": flow_url,
-                "TimeLimit": str(config.MAX_CALL_SECONDS_CAP),
-                "CustomField": call_session_id,
-            },
-        )
+        resp = await client.post(url, auth=auth, data=data)
     if resp.status_code >= 300:
-        raise HTTPException(502, f"Exotel rejected the call ({resp.status_code}): {resp.text[:500]}")
+        raise HTTPException(502, f"Exotel rejected the call ({resp.status_code}): {_provider_message(resp)}")
     try:
         return resp.json().get("Call", {}).get("Sid", "")
     except ValueError:
         return ""
+
+
+def _provider_message(resp: httpx.Response) -> str:
+    """The readable reason in a provider's error reply (Exotel RestException.Message, Plivo error)."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return resp.text[:300]
+    if isinstance(body, dict):
+        rest = body.get("RestException")
+        for value in (rest.get("Message") if isinstance(rest, dict) else None, body.get("error"), body.get("message")):
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:300]
+    return resp.text[:300]
 
 
 # ---------------------------------------------------------------- Plivo
@@ -174,7 +192,7 @@ def plivo_stream_xml(line: PhoneLine, agent_id: str, call_session_id: str = "", 
     )
 
 
-async def _plivo_call(line: PhoneLine, secrets: dict, to_number: str, agent_id: str, call_session_id: str) -> str:
+async def _plivo_call(line: PhoneLine, secrets: dict, to_number: str, agent_id: str, call_session_id: str, status_url: str = "") -> str:
     auth_id, auth_token = line.settings.get("auth_id", ""), secrets.get("auth_token", "")
     if not auth_id or not auth_token:
         raise HTTPException(400, "This number's Plivo Auth ID/Token are missing. Enter them again.")
@@ -188,10 +206,12 @@ async def _plivo_call(line: PhoneLine, secrets: dict, to_number: str, agent_id: 
                 "answer_url": plivo_answer_url(line, agent_id, call_session_id),
                 "answer_method": "POST",
                 "time_limit": config.MAX_CALL_SECONDS_CAP,
+                # Plivo reports how the call ended (CallStatus / HangupCause) here.
+                **({"hangup_url": status_url, "hangup_method": "POST"} if status_url else {}),
             },
         )
     if resp.status_code >= 300:
-        raise HTTPException(502, f"Plivo rejected the call ({resp.status_code}): {resp.text[:500]}")
+        raise HTTPException(502, f"Plivo rejected the call ({resp.status_code}): {_provider_message(resp)}")
     try:
         uuid = resp.json().get("request_uuid", "")
         return uuid[0] if isinstance(uuid, list) and uuid else str(uuid)
