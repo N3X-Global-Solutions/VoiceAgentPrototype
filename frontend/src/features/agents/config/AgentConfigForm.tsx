@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { Badge, Field, IconChip, Section, Spinner, Toggle } from '@/components/ui'
 import { api, type AgentConfig, type Catalog, type Health, type HttpTool, type PartKind, type ProviderId } from '@/lib/api'
@@ -56,6 +57,7 @@ type Props = {
 
 /** The agent's configuration, one sub-tab at a time. */
 export function AgentConfigForm({ catalog, health, value, onChange, tab }: Props) {
+  const { isAdmin } = useSession() // client logins never see provider names (white-label)
   const set = <K extends keyof AgentConfig>(key: K, v: AgentConfig[K]) => onChange({ ...value, [key]: v })
   const latest = useRef(value)
   useEffect(() => {
@@ -81,8 +83,9 @@ export function AgentConfigForm({ catalog, health, value, onChange, tab }: Props
   // The voice provider's voices for this language: its own first, then the cross-language ones.
   const voices = voicesFor(catalog, value.tts_provider, value.language)
   const languages = callLanguages(catalog, value.stt_provider, value.tts_provider)
-  const sttName = providerName(catalog, value.stt_provider)
-  const ttsName = providerName(catalog, value.tts_provider)
+  const sttName = isAdmin ? providerName(catalog, value.stt_provider) : 'speech recognition'
+  const ttsName = isAdmin ? providerName(catalog, value.tts_provider) : 'the voice service'
+  const sameProvider = value.stt_provider === value.tts_provider || !isAdmin
   const voiceGroups = [...new Set(voices.map((v) => v.group))]
 
   const changeLanguage = (language: string) => {
@@ -209,8 +212,8 @@ export function AgentConfigForm({ catalog, health, value, onChange, tab }: Props
           icon="globe"
           title="Language"
           description={
-            value.stt_provider === value.tts_provider
-              ? `The agent understands and replies in this language. Showing the ${languages.length} languages ${sttName} supports.`
+            sameProvider
+              ? `The agent understands and replies in this language. Showing the ${languages.length} languages ${isAdmin ? `${sttName} supports` : 'available'}.`
               : `The agent understands and replies in this language. Showing the ${languages.length} languages both ${sttName} (speech recognition) and ${ttsName} (voice) support.`
           }
         >
@@ -233,8 +236,8 @@ export function AgentConfigForm({ catalog, health, value, onChange, tab }: Props
           </div>
           {translateAlert}
         </Section>
-        <Section icon="headphones" title="Voice" description={`The voice the agent speaks with, from ${ttsName}. Change the provider in the Providers tab.`}>
-          <Field label="Speaker" hint={`${voices.length} ${ttsName} voices available for ${languageName}`}>
+        <Section icon="headphones" title="Voice" description={isAdmin ? `The voice the agent speaks with, from ${ttsName}. Change the provider in the Providers tab.` : 'The voice the agent speaks with.'}>
+          <Field label="Speaker" hint={`${voices.length} ${isAdmin ? `${ttsName} ` : ''}voices available for ${languageName}`}>
             <select value={value.voice} onChange={(e) => set('voice', e.target.value)}>
               {voiceGroups.map((group) => (
                 <optgroup key={group} label={group}>
@@ -259,9 +262,9 @@ export function AgentConfigForm({ catalog, health, value, onChange, tab }: Props
             }
             hint={
               value.tts_provider === 'gnani'
-                ? '1.00× is natural speed. Gnani rounds to the speeds its voice model supports.'
+                ? `1.00× is natural speed. ${isAdmin ? 'Gnani rounds' : 'This voice rounds'} to the speeds its voice model supports.`
                 : value.tts_provider === 'plivo'
-                  ? '1.00× is natural speed. Plivo voices speak between 0.70× and 1.20×; settings outside that are capped.'
+                  ? `1.00× is natural speed. ${isAdmin ? 'Plivo voices speak' : 'This voice speaks'} between 0.70× and 1.20×; settings outside that are capped.`
                   : '1.00× is natural speed.'
             }
           >
@@ -297,13 +300,15 @@ export function AgentConfigForm({ catalog, health, value, onChange, tab }: Props
                 <span className="desc">
                   {robustAvailable
                     ? 'The speech engine detects the pause. Best on noisy lines, about 2.3 s.'
-                    : `Needs Sarvam speech recognition. ${sttName} always uses Fast.`}
+                    : isAdmin
+                      ? `Needs Sarvam speech recognition. ${sttName} always uses Fast.`
+                      : "Not available with this agent's speech recognition: it always uses Fast."}
                 </span>
               </div>
             </button>
           </div>
         </Section>
-        <Section icon="mic" title="Recognition" description={`Fine-tune how ${sttName} recognises the caller's speech.`}>
+        <Section icon="mic" title="Recognition" description={isAdmin ? `Fine-tune how ${sttName} recognises the caller's speech.` : "Fine-tune how the caller's speech is recognised."}>
           <Field label="End-of-turn pause" hint="Shorter is faster, but may cut off callers who pause mid-sentence.">
             <select value={value.end_of_speech_ms ?? ''} onChange={(e) => set('end_of_speech_ms', e.target.value ? Number(e.target.value) : null)}>
               <option value="">{value.turn_detection === 'fast' || !robustAvailable ? 'Default (300 ms)' : 'Default (engine decides)'}</option>

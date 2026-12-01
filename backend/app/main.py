@@ -10,7 +10,8 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pydantic import ValidationError
 
-from app.api import auth, calls, clients, live, meta, phone_lines, testing, usage
+from app.api import auth, calls, client_logins, clients, live, meta, phone_lines, testing, usage
+from app.core.accounts import seed_client_logins
 from app.core import config
 from app.core.db import init_db
 from app.core.security import AuthMiddleware
@@ -21,6 +22,7 @@ FRONTEND_DIST = config.BACKEND_DIR.parent / "frontend" / "dist"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    seed_client_logins()  # once: a portal login for every client created before logins existed
     from app.providers import catalog
 
     ready = [info["name"] for p, info in catalog.providers().items() if catalog.configured(p)]
@@ -42,7 +44,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for module in (auth, meta, clients, phone_lines, testing, live, calls, usage):
+for module in (auth, meta, clients, client_logins, phone_lines, testing, live, calls, usage):
     app.include_router(module.router)
 
 

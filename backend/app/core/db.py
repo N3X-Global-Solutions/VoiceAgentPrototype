@@ -24,7 +24,28 @@ class Client(SQLModel, table=True):
     industry: str = ""
     contact_name: str = ""
     contact_phone: str = ""
+    contact_email: str = ""
     notes: str = ""
+    created_at: datetime = Field(default_factory=_now)
+
+
+class ClientUser(SQLModel, table=True):
+    """A sign-in to the client portal. It sees and manages only its own client's agents, numbers
+    and calls. (The administrator is not a row: it signs in with ADMIN_EMAIL from .env.)"""
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(foreign_key="client.id", index=True)
+    email: str = Field(index=True, unique=True)  # stored lower-case
+    name: str = ""
+    password_hash: str
+    # A password the admin generated or set, encrypted (app.core.crypto) so the admin can see it and
+    # share it with the client. Cleared once the client sets their own password.
+    temp_password: str = ""
+    active: bool = True
+    # Part of every session token: bumped when the password changes or the login is disabled,
+    # which signs out that login's existing sessions.
+    session_epoch: int = 0
+    last_login_at: datetime | None = None
     created_at: datetime = Field(default_factory=_now)
 
 
@@ -134,6 +155,8 @@ engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 def init_db() -> None:
     SQLModel.metadata.create_all(engine)
     _add_missing_columns()
+    with engine.begin() as conn:  # columns added above are NULL in existing rows
+        conn.execute(text("UPDATE client SET contact_email = '' WHERE contact_email IS NULL"))
 
 
 def _add_missing_columns() -> None:

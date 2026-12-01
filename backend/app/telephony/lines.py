@@ -6,15 +6,14 @@ the number to us: an "application" in their account whose answer URL points here
 API for that, so the client pastes our Voicebot URL into their call flow by hand.
 """
 
-import json
 import re
 from datetime import UTC, datetime
 
 import httpx
-from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 
 from app.core import config
+from app.core.crypto import decrypt, encrypt  # noqa: F401 (encrypt is used via lines.encrypt)
 from app.core.db import PhoneLine
 
 PROVIDERS = ("exotel", "plivo")
@@ -31,32 +30,7 @@ REQUIRED = {
 
 
 # ---------------------------------------------------------------- encryption
-
-
-def _fernet() -> Fernet:
-    key = config.CREDENTIALS_KEY
-    if not key:
-        path = config.DATA_DIR / ".credentials_key"
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(Fernet.generate_key().decode())
-            path.chmod(0o600)
-        key = path.read_text().strip()
-    return Fernet(key.encode())
-
-
-def encrypt(values: dict[str, str]) -> str:
-    return _fernet().encrypt(json.dumps(values).encode()).decode() if values else ""
-
-
-def decrypt(token: str) -> dict[str, str]:
-    if not token:
-        return {}
-    try:
-        return json.loads(_fernet().decrypt(token.encode()))
-    except InvalidToken:
-        # The key changed (or the data dir was restored without it): ask for the credentials again.
-        return {}
+# encrypt/decrypt live in app.core.crypto (shared with client logins) and are re-exported here.
 
 
 def secrets_of(line: PhoneLine) -> dict[str, str]:

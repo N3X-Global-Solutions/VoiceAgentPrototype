@@ -159,8 +159,10 @@ async def run_agent_call(
     call_session_id: str | None = None,
     line_id: str = "",
     telephony_rate: tuple[float, int] | None = None,
+    hide_cost: bool = False,
 ) -> str:
-    """Run one call to completion and persist its transcript, latency and cost."""
+    """Run one call to completion and persist its transcript, latency and cost.
+    hide_cost: a client login is on the browser call, so live updates leave out provider cost."""
     cfg = AgentConfig.model_validate(agent.config)
     browser = channel == "browser"
 
@@ -183,6 +185,8 @@ async def run_agent_call(
 
     async def send_to_client(payload: dict):
         if browser and worker is not None:
+            if hide_cost:
+                payload = {k: v for k, v in payload.items() if k not in ("cost_inr", "cost_breakdown")}
             await worker.queue_frame(RTVIServerMessageFrame(data=payload))
 
     pricing = catalog.call_pricing(cfg.stt_provider, cfg.tts_provider, cfg.llm_provider)

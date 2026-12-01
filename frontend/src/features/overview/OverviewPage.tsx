@@ -1,32 +1,35 @@
 import { useMemo } from 'react'
 import type { Navigate } from '@/app/routes'
+import { useSession } from '@/app/session'
 import { Icon, type IconName } from '@/components/Icon'
 import { Avatar, Badge, Dot, EmptyState, IconChip } from '@/components/ui'
 import { CallTable } from '@/features/calls/CallTable'
 import { agentIndex, useCalls } from '@/features/calls/useCalls'
 import type { Catalog, Client, Health } from '@/lib/api'
 import type { Tone } from '@/lib/colors'
-import { greeting, inr, latencyTone, parseDate, timeAgo } from '@/lib/format'
+import { greeting, latencyTone, parseDate, timeAgo } from '@/lib/format'
+import { LINE_STATUS, PROVIDER_NAME } from '@/lib/phoneLines'
+import { Hero } from './Hero'
 
 const DAYS = 14
-const HERO_WAVE = [30, 56, 84, 60, 100, 72, 46, 90, 64, 36, 70, 48, 24]
 
 type Kpi = { label: string; value: string; unit?: string; sub: string; icon: IconName; status?: Tone }
 
-/** Dashboard: KPIs, call volume + system status, recent calls + recently edited agents. */
+/** The client portal's dashboard (the client's own data only): KPIs, call volume + their setup,
+ *  recent calls + recently edited agents. The administrator's overview is AdminOverviewPage. */
 export function OverviewPage({
-  email,
   clients,
   catalog,
   health,
   navigate,
 }: {
-  email: string
   clients: Client[]
   catalog: Catalog | null
   health: Health | null
   navigate: Navigate
 }) {
+  const { me } = useSession()
+  const client = clients[0]
   const calls = useCalls(undefined, 0, 200, 15000)
   const agents = useMemo(() => agentIndex(clients), [clients])
 
@@ -52,17 +55,34 @@ export function OverviewPage({
       today: list.filter((c) => parseDate(c.started_at).toDateString() === today).length,
       avgLatency: voice.length ? voice.reduce((s, c) => s + (c.latency_avg_ms ?? 0), 0) / voice.length : null,
       successRate: finished.length ? (finished.filter((c) => c.status === 'completed').length / finished.length) * 100 : null,
-      spend: list.reduce((s, c) => s + c.cost_inr, 0),
       minutes: list.reduce((s, c) => s + c.duration_secs, 0) / 60,
       days,
     }
   }, [calls])
 
-  const first = email.split('@')[0].split(/[._-]/)[0]
-  const name = first.charAt(0).toUpperCase() + first.slice(1)
-  const head = <Hero name={name} navigate={navigate} />
+  const workspace = client?.name ?? me.client?.name ?? 'your business'
+  // Greet the person when the login has a person's name (not just the company's).
+  const first = me.name && me.name !== workspace ? me.name.split(/\s+/)[0] : ''
+  const head = (
+    <Hero
+      kicker={workspace}
+      title={first ? `${greeting()}, ${first}` : greeting()}
+      actions={
+        <>
+          <button className="btn btn-white" onClick={() => navigate({ page: 'new' })}>
+            <Icon name="plus" /> Create agent
+          </button>
+          <button className="btn btn-glass" onClick={() => navigate({ page: 'calls' })}>
+            <Icon name="history" /> View call logs
+          </button>
+        </>
+      }
+    >
+      Here's how your voice agents are doing. Fine-tune an agent, test it live, or review recent conversations in the call logs.
+    </Hero>
+  )
 
-  if (clients.length === 0) {
+  if (!client || client.agents.length === 0) {
     return (
       <>
         {head}
@@ -76,16 +96,18 @@ export function OverviewPage({
               </button>
             }
           >
-            Each agent belongs to a client and has its own prompt, language, voice and tools. Test it in the browser in seconds.
+            Each agent has its own prompt, language, voice and tools. Test it in the browser in seconds.
           </EmptyState>
         </div>
       </>
     )
   }
 
+  const lines = client.phone_lines
+  const connected = lines.filter((l) => l.status === 'ok').length
   const kpis: Kpi[] = [
-    { label: 'Active agents', value: String(agents.size), sub: `Across ${clients.length} client${clients.length === 1 ? '' : 's'}`, icon: 'bot' },
-    { label: 'Calls', value: calls ? String(stats.total) : '–', sub: `${stats.today} today · ${stats.minutes.toFixed(1)} min talked`, icon: 'phone' },
+    { label: 'Active agents', value: String(agents.size), sub: `${client.agents.filter((a) => lines.some((l) => l.inbound_agent_id === a.id)).length} answering a number`, icon: 'bot' },
+    { label: 'Calls', value: calls ? String(stats.total) : '–', sub: `${stats.today} today`, icon: 'phone' },
     {
       label: 'Avg response time',
       value: stats.avgLatency != null ? Math.round(stats.avgLatency).toLocaleString() : '–',
@@ -101,15 +123,13 @@ export function OverviewPage({
       sub: 'Calls completed without error',
       icon: 'check',
     },
-    { label: 'Total cost', value: inr(stats.spend), sub: 'Voice AI + phone lines, ex-GST', icon: 'coins' },
+    { label: 'Talk time', value: calls ? stats.minutes.toFixed(1) : '–', unit: calls ? 'min' : undefined, sub: 'Across all calls', icon: 'clock' },
   ]
   const maxDay = Math.max(1, ...stats.days.map((d) => d.count))
-  const recentAgents = clients
-    .flatMap((c) => c.agents.map((a) => ({ client: c, agent: a })))
+  const recentAgents = client.agents
+    .map((a) => ({ client, agent: a }))
     .sort((x, y) => parseDate(y.agent.updated_at).getTime() - parseDate(x.agent.updated_at).getTime())
     .slice(0, 5)
-  const telephony = [health?.twilio_configured && 'Twilio', health?.exotel_configured && 'Exotel'].filter(Boolean).join(' · ')
-  const inbound = health?.inbound_agent_id ? agents.get(health.inbound_agent_id) : undefined
 
   return (
     <>
@@ -165,42 +185,46 @@ export function OverviewPage({
 
         <div className="card">
           <div className="card-head">
-            <h3 className="grow">System status</h3>
-            <button className="btn btn-ghost btn-sm" onClick={() => navigate({ page: 'settings' })}>
-              Settings
+            <div className="grow">
+              <h3>Your setup</h3>
+              <p>
+                {lines.length ? `${connected} of ${lines.length} number${lines.length === 1 ? '' : 's'} connected` : 'No phone numbers yet'}
+              </p>
+            </div>
+            <button className="btn btn-ghost btn-sm" onClick={() => navigate({ page: 'numbers' })}>
+              Numbers
             </button>
           </div>
           <ul className="status-list">
             <li>
               <Dot tone={health?.provider_key_set ? 'green' : 'red'} />
-              <span className="label">Voice AI engine</span>
-              <Badge tone={health?.provider_key_set ? 'green' : 'red'}>
-                {health?.providers
-                  ? `${Object.values(health.providers).filter(Boolean).length} of ${Object.keys(health.providers).length} providers connected`
-                  : health?.provider_key_set
-                    ? 'Connected'
-                    : 'Not configured'}
-              </Badge>
+              <span className="label">Voice service</span>
+              <Badge tone={health?.provider_key_set ? 'green' : 'red'}>{health?.provider_key_set ? 'Online' : 'Unavailable'}</Badge>
             </li>
-            <li>
-              <Dot tone={telephony ? 'green' : 'gray'} />
-              <span className="label">Telephony</span>
-              <span className="value">{telephony || 'Not configured'}</span>
-            </li>
-            <li>
-              <Dot tone={health?.public_base_url?.startsWith('https://') ? 'green' : 'gray'} />
-              <span className="label">Public URL</span>
-              <span className="value truncate" style={{ maxWidth: 200 }}>
-                {health?.public_base_url?.replace(/^https?:\/\//, '') || 'Not set'}
-              </span>
-            </li>
-            <li>
-              <Dot tone={inbound ? 'brand' : 'gray'} />
-              <span className="label">Inbound agent</span>
-              <span className="value truncate" style={{ maxWidth: 200 }}>
-                {inbound ? inbound.agentName : 'None'}
-              </span>
-            </li>
+            {lines.map((l) => {
+              const answeredBy = client.agents.find((a) => a.id === l.inbound_agent_id)?.name
+              return (
+                <li key={l.id} className="clickable" onClick={() => navigate({ page: 'numbers' })}>
+                  <Dot tone={LINE_STATUS[l.status].tone} />
+                  <span className="label">
+                    <span className="cell-title mono" style={{ display: 'block' }}>
+                      {l.number}
+                    </span>
+                    <span className="cell-sub">
+                      {PROVIDER_NAME[l.provider]} · {answeredBy ? `answered by ${answeredBy}` : 'no agent answers'}
+                    </span>
+                  </span>
+                  <span className="value nowrap">{LINE_STATUS[l.status].label}</span>
+                </li>
+              )
+            })}
+            {lines.length === 0 && (
+              <li className="clickable" onClick={() => navigate({ page: 'numbers' })}>
+                <Dot tone="gray" />
+                <span className="label">Phone numbers</span>
+                <span className="value">Add your Exotel or Plivo number</span>
+              </li>
+            )}
           </ul>
         </div>
       </div>
@@ -246,7 +270,7 @@ export function OverviewPage({
                     {agent.name}
                   </span>
                   <span className="cell-sub">
-                    {client.name} · {catalog?.languages[agent.config.language] ?? agent.config.language}
+                    {catalog?.languages[agent.config.language] ?? agent.config.language} · v{agent.version}
                   </span>
                 </span>
                 <span className="value nowrap">{timeAgo(agent.updated_at)}</span>
@@ -256,32 +280,5 @@ export function OverviewPage({
         </div>
       </div>
     </>
-  )
-}
-
-/** Greeting banner with an animated waveform. */
-function Hero({ name, navigate }: { name: string; navigate: Navigate }) {
-  return (
-    <div className="hero">
-      <div>
-        <h1>
-          {greeting()}, {name}
-        </h1>
-        <p>Here's how your voice agents are doing. Build a new agent, or jump into the logs to review recent conversations.</p>
-        <div className="actions">
-          <button className="btn btn-white" onClick={() => navigate({ page: 'new' })}>
-            <Icon name="plus" /> Create agent
-          </button>
-          <button className="btn btn-glass" onClick={() => navigate({ page: 'calls' })}>
-            <Icon name="history" /> View call logs
-          </button>
-        </div>
-      </div>
-      <div className="hero-art" aria-hidden="true">
-        {HERO_WAVE.map((h, i) => (
-          <span key={i} style={{ height: h, animationDelay: `${i * 0.11}s` }} />
-        ))}
-      </div>
-    </div>
   )
 }

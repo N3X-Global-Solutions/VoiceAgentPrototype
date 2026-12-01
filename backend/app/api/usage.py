@@ -7,9 +7,10 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from app.core.db import CreditEntry, get_session, set_setting
+from app.core.security import require_admin
 from app.providers import usage
 
-router = APIRouter(tags=["usage"])
+router = APIRouter(tags=["usage"], dependencies=[Depends(require_admin)])
 
 
 class CreditIn(BaseModel):

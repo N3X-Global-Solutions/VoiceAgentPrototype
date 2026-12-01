@@ -7,12 +7,16 @@ import { AgentWorkspace } from '@/features/agents/AgentWorkspace'
 import { NewAgentPage } from '@/features/agents/NewAgentPage'
 import { CallLogsPage } from '@/features/calls/CallLogsPage'
 import { ClientsPage } from '@/features/clients/ClientsPage'
+import { NumbersPage } from '@/features/numbers/NumbersPage'
+import { OnboardClientPage } from '@/features/onboarding/OnboardClientPage'
+import { AdminOverviewPage } from '@/features/overview/AdminOverviewPage'
 import { OverviewPage } from '@/features/overview/OverviewPage'
 import { SettingsPage } from '@/features/settings/SettingsPage'
 import { UsagePage } from '@/features/usage/UsagePage'
 import { api, type Catalog, type Client, type Health } from '@/lib/api'
 import { creditsTone } from '@/lib/providers'
-import { hashFor, viewFromHash, type Navigate, type View } from './routes'
+import { allowedView, hashFor, viewFromHash, type Navigate, type View } from './routes'
+import { useSession } from './session'
 
 // Sidebar: pinned open, or a collapsed icon rail that expands while hovered. Remembered per browser.
 const PIN_KEY = 'sidebar-pinned'
@@ -25,17 +29,30 @@ function readPinned() {
   }
 }
 
-const NAV: { page: View['page']; label: string; icon: IconName }[] = [
+type NavItem = { page: View['page']; label: string; icon: IconName }
+
+// The administrator manages every client; a client login sees only its own workspace.
+const ADMIN_NAV: NavItem[] = [
   { page: 'overview', label: 'Overview', icon: 'grid' },
-  { page: 'agents', label: 'Agents', icon: 'bot' },
   { page: 'clients', label: 'Clients', icon: 'users' },
+  { page: 'agents', label: 'Agents', icon: 'bot' },
   { page: 'calls', label: 'Call logs', icon: 'history' },
   { page: 'usage', label: 'Usage & credits', icon: 'coins' },
 ]
 
+const CLIENT_NAV: NavItem[] = [
+  { page: 'overview', label: 'Overview', icon: 'grid' },
+  { page: 'agents', label: 'Agents', icon: 'bot' },
+  { page: 'numbers', label: 'Phone numbers', icon: 'phone' },
+  { page: 'calls', label: 'Call logs', icon: 'history' },
+]
+
 /** Signed-in console: sidebar, top bar, and the page for the current URL hash. */
-export function AppShell({ email, onSignOut }: { email: string; onSignOut: () => void }) {
-  const [view, setViewState] = useState<View>(viewFromHash)
+export function AppShell({ onSignOut }: { onSignOut: () => void }) {
+  const { me, isAdmin } = useSession()
+  const email = me.email
+  const NAV = isAdmin ? ADMIN_NAV : CLIENT_NAV
+  const [view, setViewState] = useState<View>(() => allowedView(viewFromHash(), me.role))
   const [catalog, setCatalog] = useState<Catalog | null>(null)
   const [health, setHealth] = useState<Health | null>(null)
   const [clients, setClients] = useState<Client[] | null>(null)
@@ -56,7 +73,8 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
     dirtyRef.current = d
   }, [])
 
-  const navigate: Navigate = useCallback((next, opts) => {
+  const navigate: Navigate = useCallback((wanted, opts) => {
+    const next = allowedView(wanted, me.role)
     const hash = hashFor(next)
     const sameAgent = next.page === 'agent' && window.location.hash.startsWith(`#/agents/${next.clientId}/${next.agentId}/`)
     if (dirtyRef.current && !sameAgent && !confirm('You have unsaved changes. Leave without saving?')) return
@@ -67,13 +85,21 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
     setViewState(next)
     setNavOpen(false)
     if (!sameAgent) window.scrollTo({ top: 0 })
-  }, [])
+  }, [me.role])
 
   useEffect(() => {
-    const onHash = () => setViewState(viewFromHash())
+    // A link this account can't open (e.g. a client following an admin URL) becomes the overview.
+    const fromHash = () => {
+      const wanted = viewFromHash()
+      const next = allowedView(wanted, me.role)
+      if (hashFor(next) !== hashFor(wanted)) history.replaceState(null, '', hashFor(next))
+      return next
+    }
+    fromHash() // the first view was already set from the hash; this only tidies the URL
+    const onHash = () => setViewState(fromHash())
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
-  }, [])
+  }, [me.role])
 
   const reload = useCallback(async () => {
     try {
@@ -104,15 +130,22 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
           return client && agent ? { client, agent } : null
         })()
       : null
-  const lowCredits = creditsTone(health)
-  const activeNav = view.page === 'agent' || view.page === 'new' ? 'agents' : view.page
+  const lowCredits = isAdmin ? creditsTone(health) : null
+  const activeNav = view.page === 'agent' || view.page === 'new' ? 'agents' : view.page === 'onboard' ? 'clients' : view.page
+  const workspaceName = me.client?.name ?? 'Your workspace'
 
   const crumbs: { label: string; to?: View }[] =
     view.page === 'agent'
-      ? [{ label: 'Agents', to: { page: 'agents' } }, { label: current?.client.name ?? '…', to: { page: 'clients' } }, { label: current?.agent.name ?? '…' }]
+      ? [
+          { label: 'Agents', to: { page: 'agents' } },
+          ...(isAdmin ? [{ label: current?.client.name ?? '…', to: { page: 'clients' } as View }] : []),
+          { label: current?.agent.name ?? '…' },
+        ]
       : view.page === 'new'
         ? [{ label: 'Agents', to: { page: 'agents' } }, { label: 'Create agent' }]
-        : [{ label: view.page === 'settings' ? 'Settings' : (NAV.find((n) => n.page === view.page)?.label ?? 'Overview') }]
+        : view.page === 'onboard'
+          ? [{ label: 'Clients', to: { page: 'clients' } }, { label: 'Onboard client' }]
+          : [{ label: view.page === 'settings' ? 'Settings' : (NAV.find((n) => n.page === view.page)?.label ?? 'Overview') }]
 
   let content: ReactNode
   if (!clients || !catalog) {
@@ -122,7 +155,15 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
       </div>
     )
   } else if (view.page === 'overview') {
-    content = <OverviewPage email={email} clients={list} catalog={catalog} health={health} navigate={navigate} />
+    content = isAdmin ? (
+      <AdminOverviewPage clients={list} health={health} catalog={catalog} navigate={navigate} />
+    ) : (
+      <OverviewPage clients={list} catalog={catalog} health={health} navigate={navigate} />
+    )
+  } else if (view.page === 'onboard') {
+    content = <OnboardClientPage clients={list} catalog={catalog} health={health} navigate={navigate} onCreated={reload} />
+  } else if (view.page === 'numbers') {
+    content = <NumbersPage client={list[0]} health={health} onChanged={reload} />
   } else if (view.page === 'agents') {
     content = <AgentsPage clients={list} catalog={catalog} health={health} navigate={navigate} />
   } else if (view.page === 'clients') {
@@ -133,8 +174,9 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
         navigate={navigate}
         onChanged={reload}
         onDelete={async (c) => {
-          const numbers = c.phone_lines.length ? ` and ${c.phone_lines.length} phone number(s)` : ''
-          if (!confirm(`Delete ${c.name}? This also deletes its ${c.agents.length} agent(s)${numbers} and their call history. This can't be undone.`)) return
+          const numbers = c.phone_lines.length ? `, ${c.phone_lines.length} phone number(s)` : ''
+          const logins = c.logins?.length ? `, ${c.logins.length} portal login(s)` : ''
+          if (!confirm(`Delete ${c.name}? This also deletes its ${c.agents.length} agent(s)${numbers}${logins} and their call history. This can't be undone.`)) return
           try {
             await api.deleteClient(c.id)
           } catch (e) {
@@ -149,7 +191,7 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
   } else if (view.page === 'usage') {
     content = <UsagePage onCreditsChanged={() => void reload()} />
   } else if (view.page === 'settings') {
-    content = <SettingsPage email={email} health={health} catalog={catalog} clients={list} navigate={navigate} onSignOut={onSignOut} />
+    content = <SettingsPage health={health} catalog={catalog} clients={list} navigate={navigate} onSignOut={onSignOut} />
   } else if (view.page === 'new') {
     content = (
       <NewAgentPage
@@ -208,7 +250,7 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
             </span>
             <span className="brand-name side-label">
               VoicePilot
-              <small>Voice agent platform</small>
+              <small className="truncate">{isAdmin ? 'Admin console' : workspaceName}</small>
             </span>
           </button>
           <button
@@ -222,13 +264,20 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
           </button>
         </div>
 
-        <button className="btn btn-primary create-btn" onClick={() => navigate({ page: 'new' })} title="Create agent">
-          <Icon name="plus" size={16} />
-          <span className="side-label">Create agent</span>
-        </button>
+        {isAdmin ? (
+          <button className="btn btn-primary create-btn" onClick={() => navigate({ page: 'onboard' })} title="Onboard a client">
+            <Icon name="plus" size={16} />
+            <span className="side-label">Onboard client</span>
+          </button>
+        ) : (
+          <button className="btn btn-primary create-btn" onClick={() => navigate({ page: 'new' })} title="Create agent">
+            <Icon name="plus" size={16} />
+            <span className="side-label">Create agent</span>
+          </button>
+        )}
 
         <nav className="nav">
-          <span className="nav-label side-label">Workspace</span>
+          <span className="nav-label side-label">{isAdmin ? 'Platform' : 'Workspace'}</span>
           {NAV.map((n) => (
             <button
               key={n.page}
@@ -241,6 +290,7 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
               <span className="side-label">{n.label}</span>
               {n.page === 'agents' && clients && <span className="count">{agentCount}</span>}
               {n.page === 'clients' && clients && <span className="count">{list.length}</span>}
+              {n.page === 'numbers' && clients && <span className="count">{list[0]?.phone_lines.length ?? 0}</span>}
               {n.page === 'usage' && lowCredits && (
                 <span className={`nav-alert tone-${lowCredits}`} title={lowCredits === 'red' ? 'A provider is out of credit' : 'A provider is low on credit'} />
               )}
@@ -263,12 +313,12 @@ export function AppShell({ email, onSignOut }: { email: string; onSignOut: () =>
             <ThemeToggle />
           </div>
           <div className="user-card">
-            <Avatar name={email.split('@')[0].replace(/[._-]/g, ' ')} seed="admin" size="sm" />
+            <Avatar name={isAdmin ? email.split('@')[0].replace(/[._-]/g, ' ') : me.name || workspaceName} seed={isAdmin ? 'admin' : me.client?.id} size="sm" />
             <span className="grow side-label">
               <span className="email truncate" title={email}>
                 {email}
               </span>
-              <span className="role">Administrator</span>
+              <span className="role truncate">{isAdmin ? 'Administrator' : `Client · ${workspaceName}`}</span>
             </span>
             <button className="btn btn-ghost btn-sm btn-icon rail-hide" onClick={onSignOut} title="Sign out" aria-label="Sign out">
               <Icon name="logout" size={15} />

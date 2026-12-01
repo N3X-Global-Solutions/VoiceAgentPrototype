@@ -1,3 +1,4 @@
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { Modal } from '@/components/Modal'
 import { Avatar, Badge, CopyField, Dot } from '@/components/ui'
@@ -26,6 +27,7 @@ export function CallDetailsModal({
   onOpenAgent?: (ref: AgentRef) => void
   onClose: () => void
 }) {
+  const { isAdmin } = useSession() // cost, usage and providers are administrator-only
   const started = parseDate(c.started_at)
   const tone = latencyTone(c.latency_avg_ms, 1000, 1400)
   const channel = CHANNEL_LABEL[c.channel] ?? c.channel
@@ -52,7 +54,7 @@ export function CallDetailsModal({
     ['Turns', String(c.turns)],
     ['Avg response', ms(c.latency_avg_ms), tone],
     ['p95 response', ms(c.latency_p95_ms), latencyTone(c.latency_p95_ms, 1200, 1700)],
-    ['Cost', inr(c.cost_inr, 3)],
+    ...(isAdmin ? ([['Cost', inr(c.cost_inr ?? 0, 3)]] as [string, string][]) : ([['Messages', String(c.transcript.filter((l) => l.role !== 'event').length)]] as [string, string][])),
   ]
 
   const usage: [string, string][] = [
@@ -70,13 +72,13 @@ export function CallDetailsModal({
     ['Started', formatDate(c.started_at, true)],
     ...(c.ended_at ? ([['Ended', formatDate(c.ended_at, true)]] as [string, string][]) : []),
     ['Agent version', `v${c.agent_version}`],
-    ['Providers', `${via('stt')} → ${via('llm')} → ${via('tts')}`],
+    ...(isAdmin ? ([['Providers', `${via('stt')} → ${via('llm')} → ${via('tts')}`]] as [string, string][]) : []),
   ]
 
   return (
     <Modal
       title={agent ? agent.agentName : 'Call details'}
-      subtitle={`${agent ? `${agent.clientName} · ` : ''}${started.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}, ${started.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`}
+      subtitle={`${agent && isAdmin ? `${agent.clientName} · ` : ''}${started.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}, ${started.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`}
       leading={agent ? <Avatar name={agent.agentName} seed={agent.agentId} square /> : undefined}
       onClose={onClose}
       onKeyDown={(e) => {
@@ -159,30 +161,34 @@ export function CallDetailsModal({
             <div className="detail-section-title">Response time per turn</div>
             <LatencyBars turns={c.latency_turns} emptyText="No voice turns were measured for this call." />
           </section>
-          <section>
-            <div className="detail-section-title">Cost</div>
-            {hasBreakdown ? (
-              <dl className="kv cost-kv">
-                {costRows.map(([label, detail, value]) => (
-                  <CostRow key={label} label={label} detail={detail} value={value} />
+          {isAdmin && (
+            <section>
+              <div className="detail-section-title">Cost</div>
+              {hasBreakdown ? (
+                <dl className="kv cost-kv">
+                  {costRows.map(([label, detail, value]) => (
+                    <CostRow key={label} label={label} detail={detail} value={value} />
+                  ))}
+                  <dt className="total">Total</dt>
+                  <dd className="total">{inr(c.cost_inr ?? 0, 2)}</dd>
+                </dl>
+              ) : (
+                <p className="muted small">
+                  {inr(c.cost_inr ?? 0, 2)} estimated. A per-part breakdown is recorded for calls made after the pricing update.
+                </p>
+              )}
+            </section>
+          )}
+          {isAdmin && (
+            <section>
+              <div className="detail-section-title">Usage</div>
+              <dl className="kv">
+                {usage.map(([k, v]) => (
+                  <Row key={k} k={k} v={v} />
                 ))}
-                <dt className="total">Total</dt>
-                <dd className="total">{inr(c.cost_inr, 2)}</dd>
               </dl>
-            ) : (
-              <p className="muted small">
-                {inr(c.cost_inr, 2)} estimated. A per-part breakdown is recorded for calls made after the pricing update.
-              </p>
-            )}
-          </section>
-          <section>
-            <div className="detail-section-title">Usage</div>
-            <dl className="kv">
-              {usage.map(([k, v]) => (
-                <Row key={k} k={k} v={v} />
-              ))}
-            </dl>
-          </section>
+            </section>
+          )}
           <section>
             <div className="detail-section-title">Call info</div>
             <dl className="kv">

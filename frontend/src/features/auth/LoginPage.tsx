@@ -1,13 +1,13 @@
 import { useState, type FormEvent } from 'react'
 import { Icon } from '@/components/Icon'
 import { IconChip, Spinner } from '@/components/ui'
-import { api } from '@/lib/api'
+import { api, type Me } from '@/lib/api'
 
 // Bar heights for the animated waveform on the brand panel.
 const WAVE = [14, 26, 40, 30, 52, 38, 56, 44, 28, 48, 34, 20, 42, 54, 36, 24, 46, 30, 18, 34, 50, 28, 16, 24]
 const YEAR = new Date().getFullYear()
 
-export function LoginPage({ onSignedIn }: { onSignedIn: (email: string) => void }) {
+export function LoginPage({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [show, setShow] = useState(false)
@@ -19,8 +19,7 @@ export function LoginPage({ onSignedIn }: { onSignedIn: (email: string) => void 
     setBusy(true)
     setError('')
     try {
-      const res = await api.login(email.trim(), password)
-      onSignedIn(res.email)
+      onSignedIn(await api.login(email.trim(), password))
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
       setBusy(false)
@@ -82,7 +81,7 @@ export function LoginPage({ onSignedIn }: { onSignedIn: (email: string) => void 
           </div>
 
           <h1>Welcome back</h1>
-          <p className="sub">Sign in with your administrator account to continue.</p>
+          <p className="sub">Sign in to manage your voice agents, phone numbers and calls.</p>
 
           <form className="login-form" onSubmit={submit} noValidate>
             {error && (
@@ -101,7 +100,7 @@ export function LoginPage({ onSignedIn }: { onSignedIn: (email: string) => void 
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="admin@company.com"
+                  placeholder="you@company.com"
                 />
               </div>
             </label>
@@ -142,7 +141,7 @@ export function LoginPage({ onSignedIn }: { onSignedIn: (email: string) => void 
           </form>
 
           <p className="login-note">
-            <Icon name="shield" size={14} /> Restricted to administrators of this workspace.
+            <Icon name="shield" size={14} /> Use the login your administrator gave you. Forgot your password? Ask them to reset it.
           </p>
         </div>
       </main>

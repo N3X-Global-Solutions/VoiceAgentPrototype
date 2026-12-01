@@ -1,27 +1,41 @@
+import { useState, type FormEvent } from 'react'
 import type { Navigate } from '@/app/routes'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { ThemeToggle } from '@/components/ThemeToggle'
-import { Avatar, Badge, CopyField, Dot, Field, IconChip, PageHead, Section } from '@/components/ui'
+import { Avatar, Badge, CopyField, Dot, Field, IconChip, PageHead, Section, Spinner } from '@/components/ui'
 import { agentIndex } from '@/features/calls/useCalls'
-import type { Catalog, Client, Health, PartKind, Price } from '@/lib/api'
+import { api, type Catalog, type Client, type Health, type PartKind, type Price } from '@/lib/api'
 import { PART_LABEL_LOWER, SOURCE_LABEL, priceText } from '@/lib/providers'
 
-/** Account, appearance, integrations status, webhook URLs and credit guards. */
-export function SettingsPage({
-  email,
-  health,
-  catalog,
-  clients,
-  navigate,
-  onSignOut,
-}: {
-  email: string
+/** Admin: account, appearance, integrations status, webhook URLs and credit guards.
+ *  Client logins get their own account page (ClientSettings). */
+export function SettingsPage(props: {
   health: Health | null
   catalog: Catalog
   clients: Client[]
   navigate: Navigate
   onSignOut: () => void
 }) {
+  const { isAdmin } = useSession()
+  return isAdmin ? <AdminSettings {...props} /> : <ClientSettings client={props.clients[0]} onSignOut={props.onSignOut} />
+}
+
+function AdminSettings({
+  health,
+  catalog,
+  clients,
+  navigate,
+  onSignOut,
+}: {
+  health: Health | null
+  catalog: Catalog
+  clients: Client[]
+  navigate: Navigate
+  onSignOut: () => void
+}) {
+  const { me } = useSession()
+  const email = me.email
   // Telephony providers must reach the server over the internet, so prefer the configured public URL.
   const base = (health?.public_base_url || window.location.origin).replace(/\/$/, '')
   const wsBase = base.replace(/^http/, 'ws')
@@ -58,7 +72,12 @@ export function SettingsPage({
               </button>
             </div>
             <p className="wide muted small">
-              Credentials are set on the server with <code>ADMIN_EMAIL</code> and <code>ADMIN_PASSWORD</code>. Changing the password signs every session out.
+              Credentials are set on the server with <code>ADMIN_EMAIL</code> and <code>ADMIN_PASSWORD</code>. Changing the password signs every session out, including
+              clients'. Client logins are managed on the{' '}
+              <button className="row-link" style={{ display: 'inline' }} onClick={() => navigate({ page: 'clients' })}>
+                Clients page
+              </button>
+              .
             </p>
           </Section>
           <Section icon="sun" title="Appearance" description="Light, dark, or follow your system setting." single>
@@ -109,7 +128,7 @@ export function SettingsPage({
               <CopyField value={`${wsBase}/ws/telephony`} />
             </Field>
             <p className="muted small">
-              These are for the workspace number in .env. Clients' own Exotel and Plivo numbers are added on the{' '}
+              These are for the workspace number in .env. Clients' own Exotel and Plivo numbers are added during onboarding or on the{' '}
               <button className="row-link" style={{ display: 'inline' }} onClick={() => navigate({ page: 'clients' })}>
                 Clients page
               </button>
@@ -207,5 +226,111 @@ function RateRow({ label, value, env, flag, note }: { label: string; value: stri
         )}
       </dd>
     </>
+  )
+}
+
+/** Client portal: their own account (password, sign out), appearance, and their company details. */
+function ClientSettings({ client, onSignOut }: { client: Client | undefined; onSignOut: () => void }) {
+  const { me } = useSession()
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+  const [confirmPw, setConfirmPw] = useState('')
+  const [show, setShow] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null)
+  const mismatch = confirmPw.length > 0 && next !== confirmPw
+  const valid = current.length > 0 && next.length >= 8 && next === confirmPw
+
+  const changePassword = async (e: FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setMessage(null)
+    try {
+      await api.changePassword(current, next)
+      setCurrent('')
+      setNext('')
+      setConfirmPw('')
+      setMessage({ text: 'Password changed. Other devices signed in with your old password are signed out.' })
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : String(err), error: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div style={{ maxWidth: 900 }}>
+      <PageHead eyebrow="Account" title="Settings" description="Your sign-in, password and appearance." />
+      <div className="stack">
+        <div className="card">
+          <Section icon="user" title="Account" description="The login your administrator created for you.">
+            <div className="wide row" style={{ gap: 14 }}>
+              <Avatar name={me.name || me.email} seed={me.client?.id} size="lg" />
+              <div className="grow" style={{ minWidth: 0 }}>
+                <div className="cell-title truncate">{me.email}</div>
+                <div className="row" style={{ gap: 6, marginTop: 4 }}>
+                  {me.name && <span className="muted small">{me.name}</span>}
+                  <Badge icon="building">{me.client?.name ?? 'Client'}</Badge>
+                </div>
+              </div>
+              <button className="btn btn-secondary" onClick={onSignOut}>
+                <Icon name="logout" /> Sign out
+              </button>
+            </div>
+            <p className="wide muted small">To change your login email, ask your administrator.</p>
+          </Section>
+          <Section icon="lock" title="Change password" description="Use at least 8 characters. Changing it signs out your other devices." single>
+            <form className="pw-form" onSubmit={changePassword}>
+              <Field label="Current password">
+                <input type={show ? 'text' : 'password'} value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" />
+              </Field>
+              <Field label="New password" hint={next && next.length < 8 ? 'At least 8 characters.' : undefined}>
+                <input type={show ? 'text' : 'password'} value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" />
+              </Field>
+              <Field label="Confirm new password" hint={mismatch ? "Doesn't match the new password." : undefined}>
+                <input type={show ? 'text' : 'password'} value={confirmPw} onChange={(e) => setConfirmPw(e.target.value)} autoComplete="new-password" />
+              </Field>
+              <div className="row" style={{ gap: 10, justifyContent: 'space-between' }}>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShow((v) => !v)} aria-pressed={show}>
+                  <Icon name={show ? 'eyeOff' : 'eye'} size={14} /> {show ? 'Hide passwords' : 'Show passwords'}
+                </button>
+                <button className="btn btn-primary" type="submit" disabled={!valid || busy}>
+                  {busy ? <Spinner /> : <Icon name="check" size={15} />} Change password
+                </button>
+              </div>
+              {message && (
+                <div className={`banner ${message.error ? 'tone-red' : 'tone-green'}`} style={{ margin: 0 }}>
+                  <Icon name={message.error ? 'alert' : 'check'} size={15} /> <span className="grow">{message.text}</span>
+                </div>
+              )}
+            </form>
+          </Section>
+          <Section icon="sun" title="Appearance" description="Light, dark, or follow your system setting." single>
+            <div style={{ maxWidth: 320 }}>
+              <ThemeToggle labels />
+            </div>
+          </Section>
+        </div>
+
+        {client && (
+          <div className="card">
+            <Section icon="building" title="Company" description="Your details on file. Ask your administrator to change them.">
+              <Field label="Company name">
+                <input value={client.name} readOnly />
+              </Field>
+              <Field label="Industry">
+                <input value={client.industry || '–'} readOnly />
+              </Field>
+              <Field label="Contact person">
+                <input value={client.contact_name || '–'} readOnly />
+              </Field>
+              <Field label="Contact phone">
+                <input value={client.contact_phone || '–'} readOnly />
+              </Field>
+            </Section>
+          </div>
+        )}
+      </div>
+    </div>
   )
 }

@@ -1,13 +1,15 @@
 import { useState } from 'react'
 import type { Navigate } from '@/app/routes'
 import { Icon } from '@/components/Icon'
-import { Avatar, Badge, Dot, EmptyState, PageHead } from '@/components/ui'
+import { Avatar, Dot, EmptyState, PageHead } from '@/components/ui'
 import type { Client, Health } from '@/lib/api'
 import { formatDate } from '@/lib/format'
 import { LINE_STATUS } from '@/lib/phoneLines'
+import { ClientModal, type ClientModalTab } from './ClientModal'
+import { PortalBadge } from './PortalBadge'
 import { PhoneLinesModal } from './PhoneLinesModal'
 
-/** Clients table: contact details, their agents, their own phone numbers, and delete. */
+/** Admin: every client with its portal login, agents and own phone numbers. Onboarding is its own page. */
 export function ClientsPage({
   clients,
   health,
@@ -23,22 +25,27 @@ export function ClientsPage({
 }) {
   const [query, setQuery] = useState('')
   const [numbersFor, setNumbersFor] = useState<{ clientId: string; lineId?: string } | null>(null)
-  // Looked up on every render, so the modal shows the client as reloaded after each change.
+  const [detailsFor, setDetailsFor] = useState<{ clientId: string; tab: ClientModalTab } | null>(null)
+  // Looked up on every render, so the modals show the client as reloaded after each change.
   const numbersClient = numbersFor ? clients.find((c) => c.id === numbersFor.clientId) : undefined
+  const detailsClient = detailsFor ? clients.find((c) => c.id === detailsFor.clientId) : undefined
   const q = query.trim().toLowerCase()
   const shown = clients.filter(
-    (c) => !q || c.name.toLowerCase().includes(q) || c.industry.toLowerCase().includes(q) || c.contact_name.toLowerCase().includes(q),
+    (c) =>
+      !q ||
+      [c.name, c.industry, c.contact_name, c.contact_email, ...(c.logins ?? []).map((l) => l.email)].some((v) => v?.toLowerCase().includes(q)) ||
+      c.phone_lines.some((l) => l.number.includes(q)),
   )
 
   return (
     <>
       <PageHead
-        eyebrow="Workspace"
+        eyebrow="Platform"
         title="Clients"
-        description="The businesses your agents work for. Each client can have several agents."
+        description="The businesses on the platform. Each has its own portal login, agents and phone numbers, and sees only its own."
         actions={
-          <button className="btn btn-primary" onClick={() => navigate({ page: 'new' })}>
-            <Icon name="plus" /> New client
+          <button className="btn btn-primary" onClick={() => navigate({ page: 'onboard' })}>
+            <Icon name="plus" /> Onboard client
           </button>
         }
       />
@@ -48,19 +55,19 @@ export function ClientsPage({
             icon="users"
             title="No clients yet"
             action={
-              <button className="btn btn-primary" onClick={() => navigate({ page: 'new' })}>
-                <Icon name="plus" /> New client
+              <button className="btn btn-primary" onClick={() => navigate({ page: 'onboard' })}>
+                <Icon name="plus" /> Onboard client
               </button>
             }
           >
-            A client is created together with its first voice agent.
+            Onboarding sets up the client, its portal login, first agent and phone number in one flow.
           </EmptyState>
         ) : (
           <>
             <div className="table-toolbar">
               <div className="input-icon">
                 <Icon name="search" size={15} />
-                <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search clients" />
+                <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search clients, emails or numbers" />
               </div>
               <span className="muted small" style={{ marginLeft: 'auto' }}>
                 {shown.length} of {clients.length}
@@ -71,7 +78,7 @@ export function ClientsPage({
                 <thead>
                   <tr>
                     <th>Client</th>
-                    <th>Contact</th>
+                    <th>Portal login</th>
                     <th>Agents</th>
                     <th>Phone numbers</th>
                     <th>Created</th>
@@ -82,25 +89,23 @@ export function ClientsPage({
                   {shown.map((c) => (
                     <tr key={c.id}>
                       <td>
-                        <span className="row" style={{ flexWrap: 'nowrap', gap: 12 }}>
+                        <button className="client-link" onClick={() => setDetailsFor({ clientId: c.id, tab: 'profile' })} title="Company profile">
                           <Avatar name={c.name} seed={c.id} square />
                           <span>
                             <span className="cell-title" style={{ display: 'block' }}>
                               {c.name}
                             </span>
-                            {c.industry ? <Badge tone="gray">{c.industry}</Badge> : <span className="cell-sub">No industry</span>}
+                            <span className="cell-sub">
+                              {[c.industry, c.contact_name, c.contact_phone].filter(Boolean).join(' · ') || 'No details yet'}
+                            </span>
                           </span>
-                        </span>
+                        </button>
                       </td>
                       <td>
-                        {c.contact_name || c.contact_phone ? (
-                          <>
-                            <span style={{ display: 'block', fontWeight: 600 }}>{c.contact_name || '–'}</span>
-                            <span className="cell-sub">{c.contact_phone}</span>
-                          </>
-                        ) : (
-                          <span className="faint">–</span>
-                        )}
+                        <button className="portal-cell" onClick={() => setDetailsFor({ clientId: c.id, tab: 'access' })} title="Manage portal access">
+                          <PortalBadge logins={c.logins ?? []} />
+                          <span className="cell-sub truncate">{c.logins?.[0]?.email ?? 'Add a login'}</span>
+                        </button>
                       </td>
                       <td>
                         <div className="chips">
@@ -133,9 +138,14 @@ export function ClientsPage({
                       </td>
                       <td className="nowrap muted">{formatDate(c.created_at)}</td>
                       <td className="num">
-                        <button className="btn btn-danger btn-sm btn-icon" onClick={() => onDelete(c)} title={`Delete ${c.name}`}>
-                          <Icon name="trash" size={14} />
-                        </button>
+                        <span className="row nowrap" style={{ gap: 6, flexWrap: 'nowrap', justifyContent: 'flex-end' }}>
+                          <button className="btn btn-ghost btn-sm btn-icon" onClick={() => setDetailsFor({ clientId: c.id, tab: 'access' })} title={`Manage ${c.name}`}>
+                            <Icon name="settings" size={14} />
+                          </button>
+                          <button className="btn btn-danger btn-sm btn-icon" onClick={() => onDelete(c)} title={`Delete ${c.name}`}>
+                            <Icon name="trash" size={14} />
+                          </button>
+                        </span>
                       </td>
                     </tr>
                   ))}
@@ -159,6 +169,9 @@ export function ClientsPage({
           onClose={() => setNumbersFor(null)}
           onChanged={onChanged}
         />
+      )}
+      {detailsClient && detailsFor && (
+        <ClientModal key={detailsClient.id} client={detailsClient} initialTab={detailsFor.tab} onClose={() => setDetailsFor(null)} onChanged={onChanged} />
       )}
     </>
   )

@@ -1,6 +1,7 @@
 import { PipecatClient, type TransportState } from '@pipecat-ai/client-js'
 import { SmallWebRTCTransport } from '@pipecat-ai/small-webrtc-transport'
 import { useEffect, useRef, useState } from 'react'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { Badge, Stat } from '@/components/ui'
 import { LatencyBars } from '@/features/calls/LatencyBars'
@@ -22,7 +23,7 @@ function addSegment(line: Line, seg: Segment): Line {
   return { ...line, segments, text: segments.map((s) => s.text.trim()).join(' ') }
 }
 
-type Usage = { stt_seconds: number; tts_chars: number; llm_prompt_tokens: number; cost_inr: number }
+type Usage = { stt_seconds: number; tts_chars: number; llm_prompt_tokens: number; cost_inr?: number } // no cost for client logins
 type Summary = { turns: number; avg_ms: number | null; p50_ms: number | null; p95_ms: number | null; max_ms: number | null }
 
 const STATE_LABEL: Record<string, string> = {
@@ -50,6 +51,7 @@ export function BrowserCall({ agent, health, ready, onEnded }: { agent: Agent; h
   const [turns, setTurns] = useState<LatencyTurn[]>([])
   const [summary, setSummary] = useState<Summary | null>(null)
   const [greetingMs, setGreetingMs] = useState<number | null>(null)
+  const { isAdmin } = useSession()
   const [usage, setUsage] = useState<Usage | null>(null)
   const [error, setError] = useState('')
   const [elapsed, setElapsed] = useState(0)
@@ -190,11 +192,9 @@ export function BrowserCall({ agent, health, ready, onEnded }: { agent: Agent; h
                 Connecting
               </Badge>
             ) : (
-              <span>
-                Cap {cap}s · ₹{health?.max_cost_per_call_inr ?? 5} per call · use headphones
-              </span>
+              <span>{isAdmin ? `Cap ${cap}s · ₹${health?.max_cost_per_call_inr ?? 5} per call · use headphones` : `Up to ${cap}s per call · use headphones`}</span>
             )}
-            {usage && <Badge>₹{usage.cost_inr.toFixed(2)}</Badge>}
+            {isAdmin && usage?.cost_inr != null && <Badge>₹{usage.cost_inr.toFixed(2)}</Badge>}
           </div>
         </div>
         {(connected || elapsed > 0) && <span className="timer">{mmss}</span>}

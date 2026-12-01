@@ -44,9 +44,24 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173 and sign in with the admin account (`ADMIN_EMAIL` / `ADMIN_PASSWORD` in `.env`; the defaults are in `.env.example`). Then: **Create agent** (sidebar) → fill in the client + agent → **Create agent** → in the **Playground** panel, press the call button (allow the microphone).
+Open http://localhost:5173 and sign in with the admin account (`ADMIN_EMAIL` / `ADMIN_PASSWORD` in `.env`; the defaults are in `.env.example`). Then: **Onboard client** (sidebar) → company, portal login, first agent, phone number (optional) → **Create client** → **Test the agent** → in the **Playground** panel, press the call button (allow the microphone).
 
 All `/api` routes need a signed-in session, except the telephony webhooks (`/telephony/*`, `/ws/telephony*`) and the demo tool (`/api/demo/order-status`).
+
+### Admin and client logins
+
+Two kinds of account sign in on the same page:
+
+| | Administrator | Client login |
+|---|---|---|
+| Who | `ADMIN_EMAIL` / `ADMIN_PASSWORD` in `.env` | a row per login, created by the admin (Clients → ⚙ → Portal access) |
+| Sees | every client, agent, number and call; usage & credits; server settings | only its own client's agents, phone numbers and calls |
+| Can | onboard and delete clients, manage logins, choose providers, set rates | edit and test its agents, add agents, manage its own numbers, change its password |
+| Never sees | | provider names, costs, credits, other clients |
+
+The server enforces this, not just the UI: client logins may call only the routes listed in `CLIENT_ROUTES` (`backend/app/core/security.py`), and each of those checks the record belongs to the login's client (`backend/app/api/deps.py`). New `/api` routes are admin-only until added there.
+
+**Existing clients get a login automatically.** The first time the server starts with this version, every client that has no login gets one with a placeholder email (`<client-name>@voicepilot.local`) and a generated password. Both show on **Clients → Portal access**: change the email to the client's real one and share the sign-in with **Copy sign-in details**. The password stays visible to the admin until the client changes it in Settings. **Reset password** or **Disable** signs the client out at once. This seeding runs once per database, so a login you delete stays deleted.
 
 Single-server alternative: `cd frontend && npm run build`. The backend then serves the UI at http://localhost:7860.
 
@@ -196,6 +211,8 @@ Saving an agent bumps its version. Each call records which version it used.
 ## 7. Deploying to a VPS (Hostinger, Docker)
 
 See **[docs/deploy-vps.md](docs/deploy-vps.md)**: frontend and backend ship in **one container** (`Dockerfile` + `docker-compose.yml`), behind the server's Nginx at https://voicepilot.n3xglobalsolutions.com. In short: add the Cloudflare DNS record, fill in `.env`, run `docker compose up -d --build`, then add the Nginx site and certificate.
+
+Updating: `git pull && docker compose up -d --build`. New tables and columns are added on startup (the SQLite database in the `app-data` volume is kept), and clients without a portal login get one (see *Admin and client logins*). The container log lists each login created.
 
 ## 8. Deploying later (AWS)
 

@@ -54,13 +54,34 @@ export type Client = {
   industry: string
   contact_name: string
   contact_phone: string
+  contact_email: string
   notes: string
   created_at: string
   agents: Agent[]
   phone_lines: PhoneLine[]
+  logins?: ClientLogin[] // administrator only
 }
 
-export type ClientFields = Omit<Client, 'id' | 'created_at' | 'agents' | 'phone_lines'>
+export type ClientFields = Omit<Client, 'id' | 'created_at' | 'agents' | 'phone_lines' | 'logins'>
+
+/** A sign-in to the client portal. temp_password: the one the admin generated or set, "" once the client changed it. */
+export type ClientLogin = {
+  id: string
+  client_id: string
+  email: string
+  name: string
+  active: boolean
+  temp_password: string
+  last_login_at: string | null
+  created_at: string
+}
+
+export type LoginInput = { email: string; name: string; password: string }
+
+export type Role = 'admin' | 'client'
+
+/** The signed-in account. Client logins only see and manage their own client. */
+export type Me = { email: string; role: Role; name: string; client: { id: string; name: string } | null }
 
 export type PhoneProvider = 'exotel' | 'plivo'
 export type LineStatus = 'unchecked' | 'ok' | 'warning' | 'error'
@@ -187,9 +208,9 @@ export type CallSession = {
   llm_prompt_tokens: number
   llm_cached_tokens: number
   llm_completion_tokens: number
-  cost_inr: number
+  cost_inr: number | null // null for client logins (provider cost is administrator-only)
   cost_breakdown: CostBreakdown | null
-  providers: Partial<Record<PartKind, ProviderId>> | null // empty for calls before provider choice (all Sarvam)
+  providers: Partial<Record<PartKind, ProviderId>> | null // empty for calls before provider choice (all Sarvam); null for clients
   transcript: { role: 'user' | 'agent' | 'event'; text: string }[]
   latency_turns: LatencyTurn[]
   error: string
@@ -277,16 +298,25 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  me: () => request<{ email: string }>('/api/auth/me'),
-  login: (email: string, password: string) =>
-    request<{ email: string }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
+  me: () => request<Me>('/api/auth/me'),
+  login: (email: string, password: string) => request<Me>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  changePassword: (current_password: string, new_password: string) =>
+    request<{ ok: boolean }>('/api/auth/password', { method: 'POST', body: JSON.stringify({ current_password, new_password }) }),
   health: () => request<Health>('/api/health'),
   catalog: () => request<Catalog>('/api/catalog'),
   clients: () => request<Client[]>('/api/clients'),
-  createClient: (client: ClientFields, agent: { name: string; config: AgentConfig }) =>
-    request<Client>('/api/clients', { method: 'POST', body: JSON.stringify({ client, agent }) }),
+  createClient: (client: ClientFields, agent: { name: string; config: AgentConfig }, login?: LoginInput) =>
+    request<Client>('/api/clients', { method: 'POST', body: JSON.stringify({ client, agent, login }) }),
+  updateClient: (id: string, client: ClientFields) => request<Client>(`/api/clients/${id}`, { method: 'PUT', body: JSON.stringify(client) }),
   deleteClient: (id: string) => request<void>(`/api/clients/${id}`, { method: 'DELETE' }),
+  addLogin: (clientId: string, login: LoginInput) =>
+    request<ClientLogin>(`/api/clients/${clientId}/logins`, { method: 'POST', body: JSON.stringify(login) }),
+  updateLogin: (id: string, login: { email: string; name: string; active: boolean }) =>
+    request<ClientLogin>(`/api/client-logins/${id}`, { method: 'PUT', body: JSON.stringify(login) }),
+  resetLoginPassword: (id: string, password = '') =>
+    request<ClientLogin>(`/api/client-logins/${id}/password`, { method: 'POST', body: JSON.stringify({ password }) }),
+  deleteLogin: (id: string) => request<void>(`/api/client-logins/${id}`, { method: 'DELETE' }),
   addAgent: (clientId: string, name: string, config: AgentConfig) =>
     request<Agent>(`/api/clients/${clientId}/agents`, { method: 'POST', body: JSON.stringify({ name, config }) }),
   updateAgent: (id: string, name: string, config: AgentConfig) =>
@@ -296,7 +326,7 @@ export const api = {
     request<{
       reply: string
       latency_ms: number
-      cost_inr: number
+      cost_inr: number | null
       ended: boolean
       tool_calls: { name: string; arguments: Record<string, unknown>; result: unknown }[]
     }>(`/api/agents/${id}/chat`, {

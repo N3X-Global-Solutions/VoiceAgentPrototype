@@ -1,14 +1,29 @@
-"""Admin sign-in: one admin account (from config) and a signed, HttpOnly session cookie."""
+"""Sign-in for the administrator (from .env) and client logins (ClientUser), with a signed,
+HttpOnly session cookie. See app.core.security for roles and the API guard."""
 
 import hmac
 import time
 from collections import defaultdict, deque
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
+from sqlmodel import Session, select
 
-from app.core import config
-from app.core.security import COOKIE_NAME, current_user, make_token
+from app.core import accounts, config
+from app.core.db import Client, ClientUser, get_session
+from app.core.security import (
+    COOKIE_NAME,
+    Principal,
+    admin_subject,
+    check_password_or_dummy,
+    client_subject,
+    current_principal,
+    make_token,
+    me_payload,
+    principal,
+    principal_from_token,
+    verify_password,
+)
 
 # ---------------------------------------------------------------- login throttle
 
@@ -40,6 +55,11 @@ class LoginIn(BaseModel):
     password: str = Field(min_length=1, max_length=200)
 
 
+class PasswordIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=1, max_length=200)
+
+
 def _set_cookie(response: Response, request: Request, value: str, max_age: int) -> None:
     response.set_cookie(
         COOKIE_NAME,
@@ -52,20 +72,37 @@ def _set_cookie(response: Response, request: Request, value: str, max_age: int) 
     )
 
 
+def _sign_in(response: Response, request: Request, token: str) -> dict:
+    _set_cookie(response, request, token, config.SESSION_TTL_HOURS * 3600)
+    who = principal_from_token(token)
+    assert who is not None
+    return me_payload(who)
+
+
 @router.post("/login")
-def login(body: LoginIn, request: Request, response: Response):
+def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_session)):
     ip = _client_ip(request)
     attempts = _recent_failures(ip)
     if len(attempts) >= MAX_FAILURES:
         raise HTTPException(429, "Too many failed sign-in attempts. Try again in 15 minutes.")
-    email_ok = hmac.compare_digest(body.email.strip().lower().encode(), config.ADMIN_EMAIL.lower().encode())
-    password_ok = hmac.compare_digest(body.password.encode(), config.ADMIN_PASSWORD.encode())
-    if not (email_ok and password_ok):
-        attempts.append(time.time())
-        raise HTTPException(401, "Incorrect email or password.")
-    attempts.clear()
-    _set_cookie(response, request, make_token(config.ADMIN_EMAIL), config.SESSION_TTL_HOURS * 3600)
-    return {"email": config.ADMIN_EMAIL}
+    email = accounts.normalize_email(body.email)
+
+    if hmac.compare_digest(email.encode(), config.ADMIN_EMAIL.lower().encode()):
+        if hmac.compare_digest(body.password.encode(), config.ADMIN_PASSWORD.encode()):
+            attempts.clear()
+            return _sign_in(response, request, make_token(admin_subject()))
+    else:
+        login = db.exec(select(ClientUser).where(ClientUser.email == email)).first()
+        if check_password_or_dummy(body.password, login.password_hash if login else None):
+            assert login is not None
+            if not login.active or db.get(Client, login.client_id) is None:
+                raise HTTPException(403, "This login is disabled. Contact your administrator.")
+            attempts.clear()
+            accounts.touch_last_login(db, login)
+            return _sign_in(response, request, make_token(client_subject(login), login.session_epoch))
+
+    attempts.append(time.time())
+    raise HTTPException(401, "Incorrect email or password.")
 
 
 @router.post("/logout")
@@ -76,7 +113,34 @@ def logout(request: Request, response: Response):
 
 @router.get("/me")
 def me(request: Request):
-    email = current_user(request)
-    if not email:
+    who = current_principal(request)
+    if who is None:
         raise HTTPException(401, "Not signed in")
-    return {"email": email}
+    return me_payload(who)
+
+
+@router.post("/password")
+def change_password(
+    body: PasswordIn,
+    request: Request,
+    response: Response,
+    who: Principal = Depends(principal),
+    db: Session = Depends(get_session),
+):
+    """A client login changes its own password. Its other sessions end; this one carries on."""
+    if who.is_admin:
+        raise HTTPException(400, "The administrator password is set on the server (ADMIN_PASSWORD in .env).")
+    login = db.get(ClientUser, who.login_id)
+    if login is None:
+        raise HTTPException(401, "Not signed in")
+    if not verify_password(body.current_password, login.password_hash):
+        raise HTTPException(400, "Your current password is not correct.")
+    new = accounts.validate_password(body.new_password)
+    if new == body.current_password:
+        raise HTTPException(400, "Choose a password different from the current one.")
+    accounts.set_password(login, new, temporary=False)
+    db.add(login)
+    db.commit()
+    db.refresh(login)
+    _set_cookie(response, request, make_token(client_subject(login), login.session_epoch), config.SESSION_TTL_HOURS * 3600)
+    return {"ok": True}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { AgentTab, Navigate } from '@/app/routes'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { Avatar, Badge, Spinner, Tabs, type TabItem } from '@/components/ui'
 import { AgentCallLogs } from '@/features/calls/AgentCallLogs'
@@ -30,6 +31,7 @@ export function AgentWorkspace({
   onSaved: () => Promise<void>
   onDirtyChange: (dirty: boolean) => void
 }) {
+  const { isAdmin } = useSession()
   const [name, setName] = useState(agent.name)
   const [config, setConfig] = useState<AgentConfig>(agent.config)
   const [saving, setSaving] = useState(false)
@@ -78,7 +80,8 @@ export function AgentWorkspace({
   }
 
   const tabs: TabItem<AgentTab>[] = [
-    ...CONFIG_TABS.map((t) => (t.id === 'tools' ? { ...t, count: config.tools.length } : t)),
+    // Which providers an agent runs on is the administrator's choice.
+    ...CONFIG_TABS.filter((t) => isAdmin || t.id !== 'providers').map((t) => (t.id === 'tools' ? { ...t, count: config.tools.length } : t)),
     { id: 'logs', label: 'Call logs', icon: 'history' },
   ]
 
@@ -88,7 +91,7 @@ export function AgentWorkspace({
         <Avatar name={agent.name} seed={agent.id} size="xl" />
         <div className="titles">
           <div className="eyebrow">
-            <button className="row-link" onClick={() => navigate({ page: 'clients' })}>
+            <button className="row-link" onClick={() => navigate(isAdmin ? { page: 'clients' } : { page: 'agents' })}>
               <Icon name="building" size={13} /> {client.name}
             </button>
             <span className="mono" title="Agent ID">
@@ -98,7 +101,7 @@ export function AgentWorkspace({
           <input className="title-input" value={name} onChange={(e) => setName(e.target.value)} aria-label="Agent name" />
           <div className="meta">
             <Badge icon="hash">v{agent.version}</Badge>
-            <Badge icon="server" title="Speech recognition → AI model → Voice">{stack}</Badge>
+            {isAdmin && <Badge icon="server" title="Speech recognition → AI model → Voice">{stack}</Badge>}
             <Badge icon="globe">{catalog.languages[agent.config.language]}</Badge>
             <Badge icon="headphones">{voice ? `${voice.name} · ${voice.style}` : agent.config.voice}</Badge>
             <Badge icon="zap">{agent.config.turn_detection === 'fast' ? 'Fast turn-taking' : 'Robust turn-taking'}</Badge>

@@ -1,0 +1,682 @@
+/* Admin console + client portal: admin overview, onboarding wizard, client access, client numbers.
+   Built from the same tokens as the rest of the app (flat graphite + teal; colour for status only). */
+
+/* ================================================================ overview banner */
+
+.hero-kicker {
+  display: inline-block;
+  margin-bottom: 8px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ================================================================ calls by client (stacked columns) */
+
+.stacked-chart {
+  gap: 12px;
+}
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 220px;
+}
+
+.legend-item i,
+.chart-tip-row i {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.legend-item b {
+  color: var(--muted);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-body {
+  display: flex;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+}
+
+.chart-y {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  /* the plot's day labels sit below the grid: keep the ticks level with its lines */
+  padding-bottom: 26px;
+  margin-top: -7px;
+  font-size: 11px;
+  color: var(--faint);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  min-width: 18px;
+}
+
+.chart-plot {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.stacked-chart .chart-grid {
+  min-height: 170px;
+}
+
+.stacked-chart .daybar {
+  align-items: center;
+  cursor: default;
+  border-radius: 6px;
+  outline: none;
+}
+
+.stacked-chart .daybar.active,
+.stacked-chart .daybar:focus-visible {
+  background: var(--surface-3);
+}
+
+.stack-col {
+  display: flex;
+  flex-direction: column-reverse; /* first client at the baseline */
+  gap: 2px; /* the surface gap between segments */
+  width: min(24px, 70%);
+  border-radius: 4px 4px 0 0;
+  overflow: hidden;
+}
+
+.stack-col span {
+  display: block;
+  flex-basis: 0;
+  min-height: 2px;
+}
+
+.stacked-chart .daybar.zero .stack-col {
+  height: 3px !important;
+  background: var(--border-strong);
+  opacity: 0.6;
+}
+
+.chart-tip {
+  position: absolute;
+  top: 0;
+  z-index: 5;
+  min-width: 180px;
+  max-width: 260px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  font-size: 12.5px;
+  pointer-events: none;
+}
+
+.chart-tip-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+  color: var(--muted);
+}
+
+.chart-tip-head b {
+  color: var(--text);
+}
+
+.chart-tip-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  color: var(--text-2);
+}
+
+.chart-tip-row span {
+  flex: 1;
+  min-width: 0;
+}
+
+.chart-tip-row b {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ================================================================ needs attention */
+
+.attention-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 0;
+}
+
+.attention-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 20px;
+  font-size: 13px;
+}
+
+.attention-list li + li {
+  border-top: 1px solid var(--border);
+}
+
+.all-clear {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 36px 24px;
+  text-align: center;
+}
+
+/* ================================================================ clients table */
+
+.client-link,
+.portal-cell {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.client-link:hover .cell-title {
+  color: var(--brand-text);
+}
+
+.portal-cell {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-width: 230px;
+}
+
+.portal-cell:hover .cell-sub {
+  color: var(--brand-text);
+}
+
+/* ================================================================ client modal: portal access */
+
+.modal-tabs {
+  padding: 12px 20px 0;
+}
+
+.modal-tabs .tabs {
+  margin-bottom: 0;
+}
+
+.access {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px 22px;
+}
+
+.access-intro {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  line-height: 1.5;
+}
+
+.access-intro svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.login-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.login-item {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.login-item.disabled {
+  background: var(--surface-2);
+}
+
+.login-item.disabled .login-top .cell-title {
+  color: var(--muted);
+}
+
+.login-item.new {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.login-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.login-pw {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.login-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.login-actions .btn-danger {
+  margin-left: auto;
+}
+
+.login-form-grid,
+.profile-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 16px;
+}
+
+.profile-form {
+  padding: 20px;
+}
+
+/* ================================================================ onboarding wizard */
+
+.wizard {
+  display: grid;
+  grid-template-columns: 250px minmax(0, 1fr);
+  gap: var(--gap);
+  align-items: start;
+}
+
+.wizard-steps {
+  position: sticky;
+  top: calc(var(--topbar-h) + 20px);
+  list-style: none;
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+.wizard-step {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wizard-step:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.wizard-step:not(:disabled):hover {
+  background: var(--surface-2);
+}
+
+.wizard-step.current {
+  background: var(--brand-soft);
+}
+
+/* connector between the step dots */
+.wizard-steps li + li .wizard-step::before {
+  content: '';
+  position: absolute;
+  left: 25px;
+  top: -6px;
+  height: 12px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--border);
+}
+
+.wizard-dot {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  font-size: 12.5px;
+  font-weight: 700;
+  background: var(--surface-3);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.wizard-step.current .wizard-dot {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: var(--brand-fg);
+}
+
+.wizard-step.done .wizard-dot {
+  background: var(--green-soft);
+  border-color: transparent;
+  color: var(--green-text);
+}
+
+.wizard-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.wizard-text strong {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.wizard-text span {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.wizard-step.current .wizard-text strong {
+  color: var(--brand-text);
+}
+
+.wizard-body {
+  min-width: 0;
+}
+
+.wizard-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: var(--gap);
+  padding: 14px 18px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+.password-preview {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px dashed var(--border-strong);
+}
+
+.password-preview code {
+  flex: 1;
+  font-family: var(--mono);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text);
+}
+
+.skip-note {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  font-size: 13px;
+  color: var(--text-2);
+  line-height: 1.55;
+}
+
+.review-card .card-head {
+  height: 52px;
+}
+
+.review-kv {
+  padding: 16px 24px 18px;
+  grid-template-columns: 140px minmax(0, 1fr);
+}
+
+.review-kv dd {
+  text-align: left;
+  font-weight: 550;
+}
+
+/* after creating */
+
+.onboard-done {
+  max-width: 1080px;
+}
+
+.done-head {
+  flex-direction: row;
+  align-items: center;
+  gap: 18px;
+  padding: 22px 24px;
+  margin-bottom: var(--gap);
+}
+
+.done-head h1 {
+  font-size: 21px;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+}
+
+.done-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--gap);
+  align-items: start;
+}
+
+.cred-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 24px 24px;
+}
+
+.done-line {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 24px 20px;
+}
+
+.next-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 16px 24px 20px;
+}
+
+/* ================================================================ client portal: phone numbers */
+
+.number-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: var(--gap);
+}
+
+.number-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+.number-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow);
+}
+
+.number-card .top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.number-card h3 {
+  font-size: 15.5px;
+  font-weight: 700;
+}
+
+.number-card .answers {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.number-card .foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 14px;
+  margin-top: auto;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.number-card .open {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 650;
+  color: var(--brand-text);
+}
+
+/* client settings: change password */
+.pw-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 440px;
+}
+
+/* ================================================================ responsive */
+
+@media (max-width: 1080px) {
+  .wizard,
+  .done-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wizard-steps {
+    position: static;
+    display: flex;
+    overflow-x: auto;
+    gap: 4px;
+    scrollbar-width: none;
+  }
+
+  .wizard-steps li {
+    flex-shrink: 0;
+  }
+
+  .wizard-steps li + li .wizard-step::before {
+    display: none;
+  }
+
+  .wizard-text span {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .login-form-grid,
+  .profile-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .review-kv {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px 0;
+    padding: 14px 16px;
+  }
+
+  .review-kv dd {
+    margin-bottom: 8px;
+  }
+
+  .wizard-foot {
+    flex-wrap: wrap;
+  }
+
+  .number-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .done-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
