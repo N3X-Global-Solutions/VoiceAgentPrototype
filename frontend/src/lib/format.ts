@@ -60,3 +60,8 @@ export function latencyTone(v: number | null | undefined, ok: number, slow: numb
   if (v == null) return undefined
   return v > slow ? 'red' : v > ok ? 'amber' : 'green'
 }
+
+/** Approximate word count from characters (about 6 per word including the space), for display. */
+export function words(chars: number) {
+  return Math.max(1, Math.round(chars / 6)).toLocaleString()
+}

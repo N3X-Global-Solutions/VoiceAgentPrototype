@@ -58,6 +58,20 @@ SESSION_TTL_HOURS = int(os.getenv("SESSION_TTL_HOURS", "72"))
 # generated once and kept in DATA_DIR. Back it up with the database: without it they can't be read.
 CREDENTIALS_KEY = os.getenv("CREDENTIALS_KEY", "")
 
+# Integrations (app.integrations): N3X's own OAuth apps, one per provider. Clients just click
+# Connect and sign in to their own account. Register these redirect URLs with each provider:
+#   {OAUTH_REDIRECT_BASE}/api/integrations/zoho/callback     (Zoho API Console)
+#   {OAUTH_REDIRECT_BASE}/api/integrations/google/callback   (Google Cloud Console)
+ZOHO_CLIENT_ID = os.getenv("ZOHO_CLIENT_ID", "").strip()
+ZOHO_CLIENT_SECRET = os.getenv("ZOHO_CLIENT_SECRET", "").strip()
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+# The address people open the app on (the sign-in comes back here). Defaults to PUBLIC_BASE_URL;
+# locally set it to http://localhost:5173 (dev UI) or http://localhost:7860.
+OAUTH_REDIRECT_BASE = (os.getenv("OAUTH_REDIRECT_BASE", "") or PUBLIC_BASE_URL).rstrip("/")
+# How often connected CRMs and sheets are checked for new leads.
+SYNC_INTERVAL_SECS = int(os.getenv("SYNC_INTERVAL_SECS", "180"))
+
 # Credit guards: every call is hard-capped, whatever the agent config says.
 MAX_CALL_SECONDS_CAP = int(os.getenv("MAX_CALL_SECONDS_CAP", "300"))
 # Voice AI cost cap per call (phone line not included). ~Rs 2.8/min at current rates, so Rs 10 ~ 3.5 min.

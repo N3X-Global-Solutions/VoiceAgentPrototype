@@ -1,0 +1,129 @@
+"""The integrations background job (started in app.main), every TICK_SECS:
+- imports from each connected Zoho CRM and Google Sheet every SYNC_INTERVAL_SECS;
+- runs due write-back jobs (call results to Zoho / the sheet), retrying failures a few times.
+
+enqueue_write_back() is called when a call's analysis is ready, and when a campaign gives up on a
+lead. Jobs live in the database (SyncJob), so they survive restarts and provider outages.
+"""
+
+import asyncio
+from datetime import timedelta
+
+from loguru import logger
+from sqlmodel import Session, select
+
+from app.core import config
+from app.core.db import CallSession, Integration, Lead, SyncJob, engine
+from app.integrations import google, zoho
+from app.integrations.oauth import ReconnectNeeded
+from app.outreach.leads import aware, now
+
+TICK_SECS = 20
+RETRY_DELAYS = (60, 300, 1800)  # then the job is marked failed
+IMPORTERS = {"zoho_crm": zoho.import_leads, "google_sheets": google.import_rows}
+
+
+def enqueue_write_back(db: Session, lead: Lead, call_id: str, kind: str) -> None:
+    """Queue the call result for the lead's CRM or sheet (if the client has one connected).
+    The caller commits."""
+    provider = "zoho_crm" if lead.external_id.startswith("zoho:") else "google_sheets" if lead.source == "sheets" else ""
+    if not provider:
+        return
+    integration = db.exec(select(Integration).where(Integration.client_id == lead.client_id, Integration.provider == provider)).first()
+    if integration is None:
+        return
+    db.add(SyncJob(client_id=lead.client_id, integration_id=integration.id, lead_id=lead.id, call_id=call_id, kind=kind))
+
+
+def _fail_connection(db: Session, integration: Integration, message: str) -> None:
+    integration.status = "error"
+    integration.last_error = message[:500]
+    db.add(integration)
+    db.commit()
+
+
+async def sync_now(db: Session, integration: Integration) -> dict:
+    """Import from one connection now. Records the result or the error on the integration."""
+    importer = IMPORTERS.get(integration.provider)
+    if importer is None:
+        return {}
+    try:
+        result = await importer(db, integration)
+    except ReconnectNeeded as e:
+        db.rollback()
+        db.refresh(integration)
+        _fail_connection(db, integration, str(e))
+        raise
+    except Exception as e:
+        db.rollback()
+        db.refresh(integration)
+        integration.last_sync_at = now()
+        integration.last_error = str(e)[:500]
+        db.add(integration)
+        db.commit()
+        raise
+    db.refresh(integration)
+    integration.last_sync_at = now()
+    integration.last_sync_result = result
+    integration.last_error = ""
+    integration.status = "connected"
+    db.add(integration)
+    db.commit()
+    if result.get("added"):
+        logger.info(f"{integration.provider} sync for client {integration.client_id}: {result}")
+    return result
+
+
+async def run_job(db: Session, job: SyncJob) -> None:
+    integration = db.get(Integration, job.integration_id)
+    lead = db.get(Lead, job.lead_id)
+    call = db.get(CallSession, job.call_id) if job.call_id else None
+    job.attempts += 1
+    job.updated_at = now()
+    try:
+        if integration is None or lead is None:
+            raise LookupError("The connection or the lead was removed.")
+        writer = zoho.write_back if integration.provider == "zoho_crm" else google.write_back_row
+        job.message = (await writer(db, integration, lead, call, job.kind))[:500]
+        job.status = "done"
+    except (ReconnectNeeded, LookupError) as e:
+        job.status, job.message = "failed", str(e)[:500]
+        if isinstance(e, ReconnectNeeded) and integration is not None:
+            _fail_connection(db, integration, str(e))
+    except Exception as e:
+        job.message = str(e)[:500]
+        if job.attempts > len(RETRY_DELAYS):
+            job.status = "failed"
+        else:
+            job.next_at = now() + timedelta(seconds=RETRY_DELAYS[job.attempts - 1])
+        logger.warning(f"Write-back {job.id} attempt {job.attempts} failed: {e}")
+    db.add(job)
+    db.commit()
+
+
+async def tick() -> None:
+    stamp = now()
+    with Session(engine) as db:
+        for integration in db.exec(select(Integration).where(Integration.status == "connected", Integration.provider.in_(tuple(IMPORTERS)))).all():
+            last = aware(integration.last_sync_at)
+            if last is None or (stamp - last).total_seconds() >= config.SYNC_INTERVAL_SECS:
+                try:
+                    await sync_now(db, integration)
+                except Exception as e:
+                    logger.warning(f"{integration.provider} sync failed for client {integration.client_id}: {e}")
+        jobs = db.exec(select(SyncJob).where(SyncJob.status == "pending").order_by(SyncJob.next_at).limit(20)).all()
+        for job in jobs:
+            if aware(job.next_at) <= stamp:
+                await run_job(db, job)
+
+
+async def run_forever() -> None:
+    logger.info(f"Integrations sync started (imports every {config.SYNC_INTERVAL_SECS}s)")
+    while True:
+        try:
+            await tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Integrations sync tick failed")
+        await asyncio.sleep(TICK_SECS)

@@ -120,7 +120,16 @@ export function AgentConfigForm({ catalog, health, value, onChange, tab }: Props
     return (
       <>
         <Section icon="chat" title="Greeting" description="The first thing the agent says when the call connects, spoken exactly as written." single>
-          <Field label="Opening line">
+          <Field
+            label="Opening line"
+            hint={
+              <>
+                Personalise it with the lead's details, e.g. <code className="var-chip">{'{{first_name|there}}'}</code> says “there” when the name is unknown. Also{' '}
+                <code className="var-chip">{'{{name}}'}</code>, <code className="var-chip">{'{{phone}}'}</code>, <code className="var-chip">{'{{email}}'}</code> and any column you imported. They
+                work in the instructions too.
+              </>
+            }
+          >
             <textarea rows={2} value={value.greeting} onChange={(e) => set('greeting', e.target.value)} />
           </Field>
           {translateAlert}
@@ -369,6 +378,58 @@ export function AgentConfigForm({ catalog, health, value, onChange, tab }: Props
           <Field label="Silence before nudge" hint="In seconds. The agent checks in, then hangs up if the line stays silent.">
             <input type="number" min={4} max={60} value={value.idle_timeout_secs} onChange={(e) => set('idle_timeout_secs', Number(e.target.value))} />
           </Field>
+        </Section>
+        <Section
+          icon="list"
+          title="After the call"
+          description="Every answered call gets a short summary and an outcome (interested, call back, not interested…), saved on the lead. Add any other details to capture."
+          single
+          aside={
+            <button
+              type="button"
+              className="btn btn-soft btn-sm"
+              disabled={value.capture_fields.length >= 15}
+              onClick={() => set('capture_fields', [...value.capture_fields, { name: '', description: '' }])}
+            >
+              <Icon name="plus" size={14} /> Add detail
+            </button>
+          }
+        >
+          {value.capture_fields.length === 0 ? (
+            <p className="muted small">No extra details. Examples: budget, preferred_location, visit_date.</p>
+          ) : (
+            <div className="capture-list">
+              {value.capture_fields.map((f, i) => (
+                <div key={i} className="capture-row">
+                  <input
+                    className="mono"
+                    value={f.name}
+                    placeholder="budget"
+                    aria-label="Detail name"
+                    onChange={(e) => {
+                      const name = e.target.value.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+/, '').slice(0, 40)
+                      set('capture_fields', value.capture_fields.map((x, j) => (j === i ? { ...x, name } : x)))
+                    }}
+                  />
+                  <input
+                    value={f.description}
+                    placeholder="What to capture, e.g. their budget in rupees"
+                    aria-label="Description"
+                    onChange={(e) => set('capture_fields', value.capture_fields.map((x, j) => (j === i ? { ...x, description: e.target.value } : x)))}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm btn-icon"
+                    title="Remove"
+                    aria-label="Remove"
+                    onClick={() => set('capture_fields', value.capture_fields.filter((_, j) => j !== i))}
+                  >
+                    <Icon name="x" size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </Section>
         <Section icon="chat" title="Call messages" description="Fixed phrases spoken exactly as written.">
           {translateAlert}

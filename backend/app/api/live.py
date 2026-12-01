@@ -1,5 +1,6 @@
 """Live calls: browser calls over WebRTC, outbound phone calls, and the telephony webhooks/WebSockets."""
 
+import json
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, WebSocket
@@ -20,23 +21,15 @@ from pipecat.transports.smallwebrtc.request_handler import (
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPIWebsocketTransport
 
-from app.api.deps import agent_or_404, line_or_404
-from app.core.db import Agent, CallSession, PhoneLine, engine, get_session, get_setting
+from app.api.deps import agent_or_404, line_or_404, require_provider_keys
+from app.core.db import Agent, PhoneLine, engine, get_session, get_setting
 from app.core.security import Principal, principal
 from app.telephony import lines
 from app.telephony import providers as telephony
-from app.agents.models import AgentConfig
-from app.providers.factory import missing_keys_message
+from app.outreach.leads import find_lead, mark_calling, normalize_phone
+from app.telephony.outbound import apply_provider_status, place_call, valid_status_signature
 from app.voice.bot import run_agent_call
 
-
-def _require_provider_keys(agent: Agent, who: Principal) -> None:
-    """Refuse a call up front if the agent's providers have no API key, instead of a silent call."""
-    message = missing_keys_message(AgentConfig.model_validate(agent.config))
-    if message:
-        if not who.is_admin:  # clients don't see provider names or server settings
-            message = "Calls with this agent aren't available right now. Contact your administrator."
-        raise HTTPException(400, message)
 
 router = APIRouter(tags=["live calls"])
 webrtc_handler = SmallWebRTCRequestHandler()
@@ -65,7 +58,7 @@ async def webrtc_offer(
 ):
     with Session(engine) as db:
         agent = agent_or_404(db, agent_id, who)
-    _require_provider_keys(agent, who)
+    require_provider_keys(agent, who)
 
     async def on_connection(connection: SmallWebRTCConnection):
         transport = SmallWebRTCTransport(
@@ -106,38 +99,38 @@ async def phone_call(agent_id: str, body: PhoneCallIn, who: Principal = Depends(
     agent = agent_or_404(db, agent_id, who)
     if not who.is_admin and not body.line_id:
         raise HTTPException(403, "Call from one of your own phone numbers.")
-    _require_provider_keys(agent, who)
+    require_provider_keys(agent, who)
     line = line_or_404(db, body.line_id, who) if body.line_id else None
     if line is not None and line.client_id != agent.client_id:
         raise HTTPException(404, "That phone number doesn't belong to this agent's client.")
-    call = CallSession(
-        agent_id=agent.id,
-        agent_version=agent.version,
-        channel=line.provider if line else body.provider,
-        direction="outbound",
-        phone_number=body.to,
-        line_id=line.id if line else "",
-        status="dialing",
-    )
-    db.add(call)
-    db.commit()
-    db.refresh(call)
-    try:
-        if line:
-            sid = await telephony.dial_line(line, body.to, agent.id, call.id)
-        elif body.provider == "twilio":
-            sid = await telephony.dial_twilio(body.to, agent.id, call.id)
-        else:
-            sid = await telephony.dial_exotel(body.to, agent.id, call.id)
-    except HTTPException as e:
-        call.status, call.error = "failed", str(e.detail)
-        db.add(call)
-        db.commit()
-        raise
-    call.provider_call_id = sid
-    db.add(call)
-    db.commit()
-    return {"call_session_id": call.id, "provider_call_id": sid}
+    # A known lead gets its name and details on the call (and the call shows on the lead).
+    phone = normalize_phone(body.to)
+    lead = find_lead(db, agent.client_id, phone) if phone else None
+    call = await place_call(db, agent, body.to, line=line, provider=body.provider, lead_id=lead.id if lead else "")
+    if lead is not None:
+        mark_calling(db, lead, call)
+    return {"call_session_id": call.id, "provider_call_id": call.provider_call_id}
+
+
+@router.api_route("/telephony/status/{call_id}", methods=["GET", "POST"])
+async def call_status(call_id: str, request: Request):
+    """Status callback for outbound calls (Exotel StatusCallback, Twilio statusCallback, Plivo
+    hangup_url). The URL carries a signature, so only the provider we gave it to can use it."""
+    if not valid_status_signature(call_id, request.query_params.get("sig", "")):
+        return Response(status_code=403)
+    data: dict[str, str] = {}
+    raw = (await request.body()).decode(errors="ignore")
+    if raw.lstrip().startswith("{"):
+        try:
+            data = {k: str(v) for k, v in json.loads(raw).items()}
+        except (ValueError, AttributeError):
+            data = {}
+    elif raw:
+        data = {k: v[0] for k, v in parse_qs(raw).items() if v}
+    data.update({k: v for k, v in request.query_params.items() if k != "sig"})
+    with Session(engine) as db:
+        apply_provider_status(db, call_id, data)
+    return {"ok": True}
 
 
 @router.post("/telephony/twilio/incoming")

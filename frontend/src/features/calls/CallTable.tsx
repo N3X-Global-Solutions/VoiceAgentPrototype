@@ -4,8 +4,9 @@ import { Icon } from '@/components/Icon'
 import { Avatar, Badge, Dot } from '@/components/ui'
 import type { CallSession } from '@/lib/api'
 import { duration, inr, latencyTone, ms, parseDate } from '@/lib/format'
+import { OUTCOME } from '@/lib/leads'
 import { CallDetailsModal } from './CallDetailsModal'
-import { CHANNEL_LABEL, STATUS_TONE, type AgentRef } from './useCalls'
+import { CHANNEL_LABEL, STATUS_TONE, statusLabel, type AgentRef } from './useCalls'
 
 /** Calls table. Clicking a row opens the call in a details dialog (with newer/older navigation). */
 export function CallTable({
@@ -90,8 +91,13 @@ export function CallTable({
                 </td>
                 <td>
                   <Badge tone={STATUS_TONE[c.status] ?? 'gray'} dot>
-                    {c.status}
+                    {statusLabel(c.status)}
                   </Badge>
+                  {!compact && c.analysis?.outcome && (
+                    <span style={{ marginLeft: 6 }}>
+                      <Badge tone={OUTCOME[c.analysis.outcome].tone}>{OUTCOME[c.analysis.outcome].label}</Badge>
+                    </span>
+                  )}
                 </td>
                 <td className="num">{duration(c.duration_secs)}</td>
                 {showTurns && <td className="num">{c.turns}</td>}

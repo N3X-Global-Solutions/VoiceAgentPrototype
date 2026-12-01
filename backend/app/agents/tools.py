@@ -6,6 +6,7 @@ import httpx
 from loguru import logger
 
 from app.agents.models import AgentConfig, HttpTool
+from app.core.netguard import UnsafeUrl, check_public_url
 
 END_CALL_DESCRIPTION = (
     "Hang up the call. Use it only after the caller clearly says goodbye, asks to end the call, "
@@ -38,6 +39,11 @@ def _openai_tool(name: str, description: str, properties: dict, required: list[s
 async def run_http_tool(tool: HttpTool, args: dict) -> dict:
     """Call the tool's endpoint. Results stay small: they are re-sent to the LLM every turn."""
     logger.info(f"Tool {tool.name} called with {args}")
+    try:
+        await check_public_url(tool.url, allow_demo=True)
+    except UnsafeUrl as e:
+        logger.warning(f"Tool {tool.name} blocked: {e}")
+        return {"error": f"The {tool.name} service is unavailable right now."}
     try:
         async with httpx.AsyncClient(timeout=tool.timeout_secs) as client:
             if tool.method == "GET":

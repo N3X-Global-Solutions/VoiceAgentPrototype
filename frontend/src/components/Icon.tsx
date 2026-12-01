@@ -226,6 +226,25 @@ const PATHS: Record<string, ReactNode> = {
       <path d="M9 3v18M16 15l-3-3 3-3" />
     </>
   ),
+  book: <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V2H6.5A2.5 2.5 0 0 0 4 4.5v15zM4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5" />,
+  megaphone: (
+    <>
+      <path d="m3 11 18-5v12L3 14v-3z" />
+      <path d="M11.6 16.8a3 3 0 1 1-5.8-1.6" />
+    </>
+  ),
+  idCard: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <circle cx="9" cy="10" r="2" />
+      <path d="M15 8h2M15 12h2M7 16h6" />
+    </>
+  ),
+  upload: <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" />,
+  pause: <path d="M7 4h3v16H7zM14 4h3v16h-3z" />,
+  play: <path d="m7 4 13 8-13 8V4z" />,
+  refresh: <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8M21 3v5h-5" />,
+  filter: <path d="M22 3H2l8 9.5V19l4 2v-8.5L22 3z" />,
 }
 
 export type IconName = keyof typeof PATHS

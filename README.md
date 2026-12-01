@@ -65,6 +65,34 @@ The server enforces this, not just the UI: client logins may call only the route
 
 Single-server alternative: `cd frontend && npm run build`. The backend then serves the UI at http://localhost:7860.
 
+### Leads, campaigns and knowledge base (client portal)
+
+These three pages are the client's own (the administrator doesn't see them in the sidebar):
+
+- **Leads**: the people the client's agents call. Import a CSV (phone plus any columns), add by hand; inbound callers on the client's own numbers are added automatically. Phone number is the key (one lead per number per client), and numbers without a country code are taken as Indian. Statuses: new → queued → calling → answered / no answer / unreachable, plus a do-not-call flag.
+- **Campaigns**: call the client's **new** leads (never called before) with one agent, from one of the client's own numbers, inside calling hours (India time), a few calls at a time, retrying no-answer and busy calls. Old leads are left out automatically, and re-importing a lead never resets it to new ("Mark as new" does, on purpose). Three dial errors in a row pause the campaign with the reason. The runner lives in the app process (`app/outreach/campaigns.py`).
+- **Knowledge base**: text, PDF / Word / text files, or a web page. Up to `KB_PROMPT_CHARS` (about 4,000 words) per agent goes into the prompt in full; beyond that the agent gets a `search_knowledge_base` tool. Only the **extracted text** is stored, in the database (`knowledgedoc` table); the uploaded file itself isn't kept.
+
+Every call also gets:
+- **Variables** in the greeting and prompt: `{{first_name}}`, `{{name}}`, `{{phone}}`, `{{email}}` and any imported column; `{{first_name|there}}` gives a fallback.
+- **After-call analysis**: a summary, an outcome (interested, call back, not interested, do not call, wrong number, no decision) and the agent's own capture fields (agent → Behaviour → After the call). It is saved on the call and the lead; it costs one small AI-model request per answered call.
+- **Final status for unanswered calls**: outbound calls pass a signed status-callback URL (`/telephony/status/<call id>`) to Exotel, Plivo or Twilio, so no-answer and busy are recorded. A call still "dialing" after 150 s is marked not answered anyway.
+
+URLs that clients enter (tool URLs, knowledge-base pages) must be public: requests to this server, localhost or private networks are refused (`app/core/netguard.py`; set `ALLOW_PRIVATE_TOOL_URLS=true` only for local development).
+
+### Integrations: Zoho CRM, Google Sheets, Google Calendar (client portal)
+
+Clients connect their own accounts on **Integrations** (sidebar → Connect). N3X registers one OAuth app per provider; set its keys in `.env` (`ZOHO_CLIENT_ID/SECRET`, `GOOGLE_CLIENT_ID/SECRET`, `OAUTH_REDIRECT_BASE`, see `.env.example`) and register the redirect URLs listed there.
+
+- **Zoho CRM**: leads are imported every `SYNC_INTERVAL_SECS` (and on "Sync now"). On the first import, leads already in Zoho arrive as "Already in CRM" and are never called automatically; leads created in Zoho afterwards with a "new" status (default: none / Not Contacted) arrive as **new**. After each call, the Lead Status is updated from the outcome, the AI summary is added as a Note, and captured details go to the Zoho fields the client mapped.
+- **Google Sheets**: one tab of a spreadsheet is the lead list (phone column required; other columns become `{{variables}}`). Rows already there are "existing" unless the client chooses to call them; rows added later are new. After each call, "Call status", "Call summary" and "Last called" columns are filled in.
+- **Google Calendar**: agents get `check_availability` and `book_appointment` tools on calls (and in the chat test), within the client's booking hours (India time). Bookings are created in the chosen calendar with the caller's name and phone.
+- **Always-on campaigns** ("Keep running: call new leads as they arrive") call new CRM / sheet leads within minutes, inside calling hours.
+
+Write-backs are queued in the database (`SyncJob`) and retried; each integration's **Activity** shows them. Tokens are encrypted like phone credentials and never sent to the browser. Disconnecting revokes access; imported leads stay.
+
+Google caveat: while the OAuth consent screen is in **Testing**, only listed test users can connect and Google expires their access after 7 days (the card then shows "Connect again"). Sheets and Calendar scopes are "sensitive": publishing the app for everyone needs Google's verification.
+
 ## 2. Credit guards (you have limited free credits)
 
 | Guard | Default | Where |

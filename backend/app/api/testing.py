@@ -6,18 +6,19 @@ import time
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from loguru import logger
 from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from app.agents.models import LANGUAGES, SCRIPTS, AgentConfig
 from app.agents.tools import openai_tools, run_http_tool
 from app.api.deps import agent_or_404
-from app.core.db import UsageCharge, get_session
+from app.core.db import get_session
 from app.core.security import Principal, principal
 from app.core.errors import NO_LLM_KEY, public_error
 from app.providers import catalog
 from app.providers.factory import chat_request
+from app.providers.llm import record_llm_charge
+from app.outreach.runtime import prepare_call
 
 router = APIRouter(tags=["testing"])
 
@@ -41,14 +42,23 @@ async def chat(agent_id: str, body: ChatIn, who: Principal = Depends(principal),
         if not who.is_admin:
             raise HTTPException(400, "This agent's AI service isn't available right now. Contact your administrator.")
         raise HTTPException(400, f"This agent's AI model needs {catalog.providers()[provider]['key_env']} in the server's .env.")
-    history = [m for m in body.messages[-20:] if m.get("role") in ("user", "assistant")]
+    history = _history(body.messages)
+    # Same prompt as a call: {{variables}} use their fallbacks (no lead), plus the knowledge base.
+    setup = prepare_call(db, agent, cfg)
+    cfg = setup.cfg
     messages: list[dict] = [
-        {"role": "system", "content": cfg.system_prompt()},
+        {"role": "system", "content": setup.system_prompt},
         {"role": "assistant", "content": cfg.greeting},
         *history,
     ]
     tools = openai_tools(cfg)
+    builtins = {t.name: t for t in setup.tools}  # knowledge-base search, calendar booking...
+    tools += [
+        {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": {"type": "object", "properties": t.parameters, "required": t.required}}}
+        for t in setup.tools
+    ]
     tools_by_name = {t.name: t for t in cfg.tools}
+    first_new = len(messages)  # what this turn adds is returned, so the next turn keeps tool results
     tool_log: list[dict] = []
     cost = 0.0
     ended = False
@@ -76,6 +86,8 @@ async def chat(agent_id: str, body: ChatIn, who: Principal = Depends(principal),
                     result = {"status": "ending call"}
                 elif name in tools_by_name:
                     result = await run_http_tool(tools_by_name[name], args)
+                elif name in builtins:
+                    result = await builtins[name].run(args)
                 else:
                     result = {"error": f"Unknown tool {name}"}
                 tool_log.append({"name": name, "arguments": args, "result": result})
@@ -86,11 +98,29 @@ async def chat(agent_id: str, body: ChatIn, who: Principal = Depends(principal),
 
     return {
         "reply": reply,
+        "messages": [*messages[first_new:], {"role": "assistant", "content": reply}],
         "tool_calls": tool_log,
         "ended": ended,
         "latency_ms": round((time.perf_counter() - started) * 1000),
         "cost_inr": round(cost, 4) if who.is_admin else None,  # provider cost is admin-only
     }
+
+
+def _history(raw: list[dict]) -> list[dict]:
+    """The conversation so far, including tool calls and results (as a real call keeps them), so the
+    model can use e.g. the exact slot times check_availability returned in an earlier turn."""
+    out: list[dict] = []
+    for m in raw[-40:]:
+        role = m.get("role")
+        if role == "user" or (role == "assistant" and not m.get("tool_calls")):
+            out.append({"role": role, "content": str(m.get("content") or "")})
+        elif role == "assistant":
+            out.append({"role": "assistant", "content": m.get("content"), "tool_calls": m["tool_calls"]})
+        elif role == "tool" and m.get("tool_call_id"):
+            out.append({"role": "tool", "tool_call_id": str(m["tool_call_id"]), "content": str(m.get("content") or "")})
+    while out and out[0]["role"] == "tool":  # cut mid-exchange by the 40-message window
+        out.pop(0)
+    return out
 
 
 async def _chat(
@@ -130,22 +160,7 @@ async def _chat(
 
 
 def _record_charge(db: Session, provider: str, usage: dict, source: str, agent_id: str) -> float:
-    prices = catalog.part(provider, "llm")["prices"]
-    prompt = usage.get("prompt_tokens") or 0
-    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-    completion = usage.get("completion_tokens") or 0
-    cost = (
-        max(prompt - cached, 0) / 1e6 * prices["input"].rate
-        + cached / 1e6 * prices["cached"].rate
-        + completion / 1e6 * prices["output"].rate
-    )
-    try:
-        db.add(UsageCharge(provider=provider, source=source, agent_id=agent_id, amount_inr=round(cost, 6), input_tokens=prompt, output_tokens=completion))
-        db.commit()
-    except Exception as e:  # metering must never break the test itself
-        db.rollback()
-        logger.warning(f"Could not record {source} usage: {e}")
-    return cost
+    return record_llm_charge(db, provider, usage, source, agent_id)
 
 
 @router.post("/api/translate")

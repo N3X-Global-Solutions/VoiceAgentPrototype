@@ -10,11 +10,15 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pydantic import ValidationError
 
-from app.api import auth, calls, client_logins, clients, live, meta, phone_lines, testing, usage
+import asyncio
+
+from app.api import auth, calls, campaigns, client_logins, clients, integrations, knowledge, leads, live, meta, phone_lines, testing, usage
 from app.core.accounts import seed_client_logins
 from app.core import config
 from app.core.db import init_db
 from app.core.security import AuthMiddleware
+from app.integrations.sync import run_forever as run_integrations
+from app.outreach.campaigns import run_forever as run_campaigns
 
 FRONTEND_DIST = config.BACKEND_DIR.parent / "frontend" / "dist"
 
@@ -30,7 +34,13 @@ async def lifespan(app: FastAPI):
         logger.info(f"Voice AI providers with keys: {', '.join(ready)}")
     else:
         logger.warning("No voice AI provider key is set (SARVAM_API_KEY / NAVANA_API_KEY / GNANI_API_KEY): calls will fail")
+    runners = [
+        asyncio.create_task(run_campaigns()),  # campaigns + marking unanswered dials
+        asyncio.create_task(run_integrations()),  # CRM / sheet imports + write-backs
+    ]
     yield
+    for runner in runners:
+        runner.cancel()
     await live.webrtc_handler.close()
 
 
@@ -44,7 +54,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for module in (auth, meta, clients, client_logins, phone_lines, testing, live, calls, usage):
+for module in (auth, meta, clients, client_logins, phone_lines, testing, live, calls, usage, leads, campaigns, knowledge, integrations):
     app.include_router(module.router)
 
 

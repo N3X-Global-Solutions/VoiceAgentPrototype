@@ -44,7 +44,11 @@ from pipecat.workers.runner import WorkerRunner
 from app.core import config
 from app.agents.models import AgentConfig, HttpTool
 from app.voice.call_metrics import CallMetricsObserver
-from app.core.db import Agent, CallSession, engine
+from app.core.db import Agent, CallSession, Lead, engine
+from app.outreach.analysis import schedule_analysis
+from app.outreach.builtin_tools import BuiltinTool
+from app.outreach.leads import link_inbound_caller, on_call_ended
+from app.outreach.runtime import prepare_call
 from app.core.errors import public_error
 from app.agents.tools import END_CALL_DESCRIPTION, run_http_tool
 from app.providers import catalog, factory
@@ -61,6 +65,15 @@ def _tool_schema(tool: HttpTool) -> FunctionSchema:
 def _http_tool_handler(tool: HttpTool):
     async def handler(params: FunctionCallParams):
         await params.result_callback(await run_http_tool(tool, dict(params.arguments or {})))
+
+    return handler
+
+
+def _builtin_handler(tool: BuiltinTool, call_id: str):
+    async def handler(params: FunctionCallParams):
+        args = dict(params.arguments or {})
+        logger.info(f"[{call_id}] {tool.name} {args}")
+        await params.result_callback(await tool.run(args))
 
     return handler
 
@@ -176,10 +189,18 @@ async def run_agent_call(
         call.line_id = line_id or call.line_id
         call.providers = {"stt": cfg.stt_provider, "llm": cfg.llm_provider, "tts": cfg.tts_provider}
         call.status = "active"
+        # Who the agent is talking to: the lead an outbound call was placed for, or an inbound caller
+        # on a client's own number (found among the client's leads, or added as a new one).
+        lead = db.get(Lead, call.lead_id) if call.lead_id else None
+        if lead is None and line_id and direction == "inbound":
+            lead = link_inbound_caller(db, call, agent.client_id)
         db.add(call)
         db.commit()
         db.refresh(call)
         call_id = call.id
+        # The lead's {{variables}} filled in, plus what's known about them and the knowledge base.
+        setup = prepare_call(db, agent, cfg, lead, direction)
+    cfg = setup.cfg
 
     worker: PipelineWorker | None = None
 
@@ -239,8 +260,12 @@ async def run_agent_call(
         functions.append(_tool_schema(tool))
         llm.register_function(tool.name, _http_tool_handler(tool))
 
+    for builtin in setup.tools:  # knowledge-base search, calendar booking...
+        functions.append(FunctionSchema(name=builtin.name, description=builtin.description, properties=builtin.parameters, required=builtin.required))
+        llm.register_function(builtin.name, _builtin_handler(builtin, call_id))
+
     messages = [
-        {"role": "system", "content": cfg.system_prompt()},
+        {"role": "system", "content": setup.system_prompt},
         {"role": "assistant", "content": cfg.greeting},
     ]
     context = LLMContext(messages, tools=ToolsSchema(standard_tools=functions) if functions else None)
@@ -391,6 +416,7 @@ async def run_agent_call(
             greet_task.cancel()
         metrics.finish()
         _save_call(call_id, metrics, call_error, cfg)
+        schedule_analysis(call_id)  # summary + outcome, in the background
     return call_id
 
 
@@ -422,5 +448,6 @@ def _save_call(call_id: str, metrics: CallMetricsObserver, error: str, cfg: Agen
         call.transcript = metrics.transcript
         call.latency_turns = metrics.turns
         db.add(call)
+        on_call_ended(db, call)  # the lead and its campaign entry
         db.commit()
     logger.info(f"[{call_id}] saved: {summary} cost Rs {usage['cost_inr']}")

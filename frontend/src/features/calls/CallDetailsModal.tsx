@@ -7,7 +7,8 @@ import { publicText } from '@/lib/colors'
 import { duration, formatDate, inr, latencyTone, ms, parseDate } from '@/lib/format'
 import { PROVIDER_NAME } from '@/lib/providers'
 import { LatencyBars } from './LatencyBars'
-import { CHANNEL_LABEL, STATUS_TONE, type AgentRef } from './useCalls'
+import { CHANNEL_LABEL, STATUS_TONE, statusLabel, type AgentRef } from './useCalls'
+import { OUTCOME } from '@/lib/leads'
 
 /** Everything about one call in a dialog: summary, transcript, latency, usage and identifiers. */
 export function CallDetailsModal({
@@ -91,7 +92,7 @@ export function CallDetailsModal({
             {channel}
           </Badge>
           <Badge tone={STATUS_TONE[c.status] ?? 'gray'} dot>
-            {c.status}
+            {statusLabel(c.status)}
           </Badge>
         </div>
       }
@@ -138,6 +139,23 @@ export function CallDetailsModal({
           {c.error && (
             <div className="banner tone-red">
               <Icon name="alert" /> <span className="grow">{publicText(c.error)}</span>
+            </div>
+          )}
+          {c.analysis?.summary && (
+            <div className="call-insight">
+              <div className="detail-section-title">
+                <span>Summary</span>
+                {c.analysis.outcome && <Badge tone={OUTCOME[c.analysis.outcome].tone}>{OUTCOME[c.analysis.outcome].label}</Badge>}
+              </div>
+              <p>{c.analysis.summary}</p>
+              {(c.analysis.callback_time || Object.keys(c.analysis.fields ?? {}).length > 0) && (
+                <dl className="kv insight-kv">
+                  {c.analysis.callback_time && <Row k="Call back" v={c.analysis.callback_time} />}
+                  {Object.entries(c.analysis.fields ?? {}).map(([k, v]) => (
+                    <Row key={k} k={k.replace(/_/g, ' ')} v={v} />
+                  ))}
+                </dl>
+              )}
             </div>
           )}
           <div className="detail-section-title">

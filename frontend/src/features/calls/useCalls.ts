@@ -7,6 +7,13 @@ export const STATUS_TONE: Record<string, Tone> = {
   failed: 'red',
   active: 'blue',
   dialing: 'amber',
+  no_answer: 'amber',
+  busy: 'amber',
+}
+
+/** Call status as shown in tables: "no_answer" -> "no answer". */
+export function statusLabel(status: string) {
+  return status.replace('_', ' ')
 }
 
 export const CHANNEL_LABEL: Record<string, string> = {

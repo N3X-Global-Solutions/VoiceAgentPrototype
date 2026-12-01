@@ -11,6 +11,10 @@ export type View =
   | { page: 'clients' }
   | { page: 'onboard' }
   | { page: 'numbers' }
+  | { page: 'leads' }
+  | { page: 'campaigns'; campaignId?: string }
+  | { page: 'knowledge' }
+  | { page: 'integrations'; notice?: { ok: boolean; text: string } }
   | { page: 'calls' }
   | { page: 'usage' }
   | { page: 'settings' }
@@ -21,7 +25,8 @@ const AGENT_TABS: AgentTab[] = ['prompt', 'providers', 'voice', 'speech', 'call'
 
 // Pages only one kind of account has. The server enforces the same split on every request.
 const ADMIN_ONLY: View['page'][] = ['clients', 'onboard', 'usage']
-const CLIENT_ONLY: View['page'][] = ['numbers']
+// Leads, campaigns and the knowledge base are the client's own to run; the admin doesn't manage them.
+const CLIENT_ONLY: View['page'][] = ['numbers', 'leads', 'campaigns', 'knowledge', 'integrations']
 
 /** The view, or the overview when this account can't open it (e.g. a client following an admin link). */
 export function allowedView(view: View, role: Role): View {
@@ -46,6 +51,15 @@ export function viewFromHash(hash = window.location.hash): View {
       return a === 'onboard' ? { page: 'onboard' } : { page: 'clients' }
     case 'numbers':
       return { page: 'numbers' }
+    case 'leads':
+      return { page: 'leads' }
+    case 'campaigns':
+      return a ? { page: 'campaigns', campaignId: a } : { page: 'campaigns' }
+    case 'knowledge':
+      return { page: 'knowledge' }
+    case 'integrations':
+      // Back from a sign-in: #/integrations/connected/<provider> or #/integrations/failed/<message>
+      return a === 'connected' || a === 'failed' ? { page: 'integrations', notice: { ok: a === 'connected', text: decodeURIComponent(b ?? '') } } : { page: 'integrations' }
     case 'calls':
       return { page: 'calls' }
     case 'usage':
@@ -63,6 +77,10 @@ export function hashFor(view: View): string {
       return '#/'
     case 'onboard':
       return '#/clients/onboard'
+    case 'campaigns':
+      return view.campaignId ? `#/campaigns/${view.campaignId}` : '#/campaigns'
+    case 'integrations':
+      return '#/integrations'
     case 'new':
       return view.clientId ? `#/agents/new/${view.clientId}` : '#/agents/new'
     case 'agent':
