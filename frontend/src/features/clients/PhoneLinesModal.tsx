@@ -1,34 +1,34 @@
 import { useState } from 'react'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { Modal } from '@/components/Modal'
-import { Badge, CopyField, EmptyState, Field, IconChip, Spinner } from '@/components/ui'
-import { api, type Client, type Health, type PhoneLine, type PhoneLineInput, type PhoneProvider } from '@/lib/api'
-import { LINE_STATUS, PROVIDER_NAME } from '@/lib/phoneLines'
-
-const EXOTEL_REGIONS = [
-  { host: 'api.exotel.com', label: 'Singapore (api.exotel.com)' },
-  { host: 'api.in.exotel.com', label: 'Mumbai (api.in.exotel.com)' },
-]
+import { Badge, CopyField, EmptyState, IconChip, Spinner } from '@/components/ui'
+import { api, type Client, type Health, type PhoneLine, type PhoneLineInput } from '@/lib/api'
+import { LINE_STATUS, PROVIDER_NAME, emptyLineInput, lineInputValid } from '@/lib/phoneLines'
+import { PhoneLineFields } from './PhoneLineFields'
 
 /** A client's own Exotel/Plivo numbers: list, add, edit, re-check and remove. */
 export function PhoneLinesModal({
   client,
   health,
   initialLineId,
+  startNew,
   onClose,
   onChanged,
 }: {
   client: Client
   health: Health | null
   initialLineId?: string
+  startNew?: boolean // open straight on the "add a number" form
   onClose: () => void
   onChanged: () => Promise<void> | void
 }) {
   const initial = initialLineId ? client.phone_lines.find((l) => l.id === initialLineId) : undefined
   // null = the list; 'new' = the add form; a line = its edit form.
-  const [editing, setEditing] = useState<PhoneLine | 'new' | null>(initial ?? (client.phone_lines.length ? null : 'new'))
+  const [editing, setEditing] = useState<PhoneLine | 'new' | null>(initial ?? (startNew || !client.phone_lines.length ? 'new' : null))
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
+  const { isAdmin } = useSession()
   const lines = client.phone_lines
   const agentName = (id: string) => client.agents.find((a) => a.id === id)?.name
 
@@ -69,12 +69,12 @@ export function PhoneLinesModal({
     <Modal
       size="md"
       title="Phone numbers"
-      subtitle={`${client.name} · the client's own Exotel or Plivo numbers`}
+      subtitle={isAdmin ? `${client.name} · the client's own Exotel or Plivo numbers` : 'Your own Exotel or Plivo numbers'}
       leading={<IconChip icon="phone" tone="brand" />}
       onClose={onClose}
       footer={
         <>
-          <span>Calls on these numbers are billed to the client's own provider account.</span>
+          <span>Calls on these numbers are billed to {isAdmin ? "the client's" : 'your'} own provider account.</span>
           <button className="btn btn-primary btn-sm" onClick={() => setEditing('new')}>
             <Icon name="plus" size={14} /> Add number
           </button>
@@ -88,7 +88,7 @@ export function PhoneLinesModal({
       )}
       {lines.length === 0 ? (
         <EmptyState icon="phone" title="No numbers yet">
-          Add the client's Exotel or Plivo number so their agents call from it and answer calls to it.
+          Add {isAdmin ? "the client's" : 'your'} Exotel or Plivo number so {isAdmin ? 'their' : 'your'} agents call from it and answer calls to it.
         </EmptyState>
       ) : (
         <ul className="line-list">
@@ -149,9 +149,9 @@ export function PhoneLinesModal({
 }
 
 /** Exotel has no API to point a number at us: the client pastes this URL into their call flow. */
-function ExotelSetup({ line }: { line: PhoneLine }) {
+export function ExotelSetup({ line }: { line: PhoneLine }) {
   if (!line.urls.voicebot) {
-    return <p className="line-detail tone-amber">Set PUBLIC_BASE_URL to an https URL to get this number's Voicebot URL.</p>
+    return <p className="line-detail tone-amber">This number's Voicebot URL appears once the server has a public https address (PUBLIC_BASE_URL).</p>
   }
   return (
     <div className="line-setup">
@@ -162,19 +162,6 @@ function ExotelSetup({ line }: { line: PhoneLine }) {
       </span>
     </div>
   )
-}
-
-function emptyInput(client: Client): PhoneLineInput {
-  return {
-    provider: 'exotel',
-    label: '',
-    number: '',
-    inbound_agent_id: client.agents[0]?.id ?? '',
-    settings: { subdomain: 'api.exotel.com' },
-    secrets: {},
-    price_per_min: null,
-    pulse_secs: null,
-  }
 }
 
 function LineForm({
@@ -204,27 +191,16 @@ function LineForm({
           price_per_min: line.price_per_min,
           pulse_secs: line.pulse_secs,
         }
-      : emptyInput(client),
+      : emptyLineInput(client.agents[0]?.id ?? ''),
   )
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   // After a save that didn't fully work, stay on the form and show why.
   const [result, setResult] = useState<PhoneLine | null>(null)
 
+  const { isAdmin } = useSession()
   const exotel = value.provider === 'exotel'
-  const setSetting = (k: string, v: string) => setValue({ ...value, settings: { ...value.settings, [k]: v } })
-  const setSecret = (k: string, v: string) => setValue({ ...value, secrets: { ...value.secrets, [k]: v } })
-  const secretHint = (k: string) => (line?.secrets[k] ? `Saved (${line.secrets[k]}). Leave blank to keep it.` : undefined)
-  const needSecret = (k: string) => !line?.secrets[k] && !value.secrets[k]?.trim()
-
-  const required = exotel ? ['account_sid'] : ['auth_id']
-  const valid =
-    value.number.replace(/\D/g, '').length >= 7 &&
-    required.every((k) => value.settings[k]?.trim()) &&
-    !(exotel ? ['api_key', 'api_token'] : ['auth_token']).some(needSecret)
-
-  const defaultRate = exotel ? health?.rates.exotel_per_min : health?.rates.plivo_per_min
-  const defaultPulse = exotel ? health?.rates.exotel_pulse_secs : health?.rates.plivo_pulse_secs
+  const valid = lineInputValid(value, line)
 
   const save = async () => {
     setSaving(true)
@@ -272,7 +248,7 @@ function LineForm({
     <Modal
       size="md"
       title={line ? `Edit ${line.number}` : 'Add a phone number'}
-      subtitle={`${client.name} · their own ${exotel ? 'Exotel' : 'Plivo'} account`}
+      subtitle={isAdmin ? `${client.name} · their own ${exotel ? 'Exotel' : 'Plivo'} account` : `Your own ${exotel ? 'Exotel' : 'Plivo'} account`}
       leading={<IconChip icon="phone" tone="brand" />}
       onClose={onClose}
       footer={
@@ -296,101 +272,7 @@ function LineForm({
       }
     >
       <div className="section-body line-form">
-        <Field label="Provider" wide>
-          <div className="segmented full">
-            {(['exotel', 'plivo'] as PhoneProvider[]).map((p) => (
-              <button
-                key={p}
-                className={value.provider === p ? 'active' : ''}
-                disabled={!!line && line.provider !== p}
-                onClick={() => setValue({ ...value, provider: p, settings: p === 'exotel' ? { subdomain: 'api.exotel.com' } : {}, secrets: {} })}
-              >
-                {PROVIDER_NAME[p]}
-              </button>
-            ))}
-          </div>
-        </Field>
-
-        <Field label={exotel ? 'ExoPhone *' : 'Phone number *'} hint={exotel ? 'The virtual number, as Exotel shows it.' : 'With country code, e.g. +91 80 3123 4567.'}>
-          <input value={value.number} onChange={(e) => setValue({ ...value, number: e.target.value })} placeholder={exotel ? '08047112233' : '+918031234567'} inputMode="tel" autoFocus />
-        </Field>
-        <Field label="Label" hint="Optional, e.g. “Support line”.">
-          <input value={value.label} onChange={(e) => setValue({ ...value, label: e.target.value })} />
-        </Field>
-
-        <Field label="Answers calls to this number" wide hint="Outbound calls can use this number from any of the client's agents.">
-          <select value={value.inbound_agent_id} onChange={(e) => setValue({ ...value, inbound_agent_id: e.target.value })}>
-            <option value="">No agent (calls are declined)</option>
-            {client.agents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
-          </select>
-        </Field>
-
-        {exotel ? (
-          <>
-            <Field label="Account SID *" hint="Exotel dashboard → API settings.">
-              <input value={value.settings.account_sid ?? ''} onChange={(e) => setSetting('account_sid', e.target.value)} autoComplete="off" />
-            </Field>
-            <Field label="Region">
-              <select value={value.settings.subdomain ?? 'api.exotel.com'} onChange={(e) => setSetting('subdomain', e.target.value)}>
-                {EXOTEL_REGIONS.map((r) => (
-                  <option key={r.host} value={r.host}>
-                    {r.label}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label={`API key${line ? '' : ' *'}`} hint={secretHint('api_key')}>
-              <input type="password" value={value.secrets.api_key ?? ''} onChange={(e) => setSecret('api_key', e.target.value)} autoComplete="new-password" />
-            </Field>
-            <Field label={`API token${line ? '' : ' *'}`} hint={secretHint('api_token')}>
-              <input type="password" value={value.secrets.api_token ?? ''} onChange={(e) => setSecret('api_token', e.target.value)} autoComplete="new-password" />
-            </Field>
-            <Field label="Flow (app) ID" wide hint="Needed for outbound calls: the number at the end of the flow's URL in App Bazaar. The flow needs a Voicebot applet; you get its URL after saving.">
-              <input value={value.settings.flow_app_id ?? ''} onChange={(e) => setSetting('flow_app_id', e.target.value)} placeholder="123456" />
-            </Field>
-          </>
-        ) : (
-          <>
-            <Field label="Auth ID *" hint="Plivo console → overview.">
-              <input value={value.settings.auth_id ?? ''} onChange={(e) => setSetting('auth_id', e.target.value)} autoComplete="off" />
-            </Field>
-            <Field label={`Auth token${line ? '' : ' *'}`} hint={secretHint('auth_token')}>
-              <input type="password" value={value.secrets.auth_token ?? ''} onChange={(e) => setSecret('auth_token', e.target.value)} autoComplete="new-password" />
-            </Field>
-            <div className="inline-alert wide" style={{ background: 'var(--blue-soft)', color: 'var(--blue-text)' }}>
-              <Icon name="link" size={15} />
-              <span style={{ flex: 1, minWidth: 0 }}>
-                Saving connects the number for you: it creates an application in the client's Plivo account and links the number to it. Removing the number gives back the
-                application it had before.
-              </span>
-            </div>
-          </>
-        )}
-
-        <Field label="Line rate (₹ per minute)" hint={`Optional: for this number's cost in call logs. Default ₹${defaultRate ?? 0}.`}>
-          <input
-            type="number"
-            min={0}
-            step="0.01"
-            value={value.price_per_min ?? ''}
-            placeholder={String(defaultRate ?? '')}
-            onChange={(e) => setValue({ ...value, price_per_min: e.target.value === '' ? null : Number(e.target.value) })}
-          />
-        </Field>
-        <Field label="Billing pulse (seconds)" hint={`Default ${defaultPulse ?? 60}s.`}>
-          <input
-            type="number"
-            min={1}
-            step={1}
-            value={value.pulse_secs ?? ''}
-            placeholder={String(defaultPulse ?? '')}
-            onChange={(e) => setValue({ ...value, pulse_secs: e.target.value === '' ? null : Number(e.target.value) })}
-          />
-        </Field>
+        <PhoneLineFields value={value} onChange={setValue} agents={client.agents} existing={line} health={health} showRates={isAdmin} autoFocus />
       </div>
     </Modal>
   )

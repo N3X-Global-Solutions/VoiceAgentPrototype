@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { PROVIDER_NAME } from '@/lib/phoneLines'
 import { api, type Agent, type CallRoute, type Health, type PhoneLine } from '@/lib/api'
@@ -20,6 +21,7 @@ export function PhoneTest({
   ready: boolean
   onPlaced: () => void
 }) {
+  const { isAdmin } = useSession()
   const options: From[] = [
     ...lines.map((l) => ({
       key: `line:${l.id}`,
@@ -27,25 +29,31 @@ export function PhoneTest({
       route: { line_id: l.id },
       // "warning" lines can still dial (e.g. the number wasn't on the first page of ExoPhones).
       ready: l.status === 'ok' || l.status === 'warning',
-      setup: l.status_detail || 'Check this number on the Clients page',
+      setup: l.status_detail || (isAdmin ? 'Check this number on the Clients page' : 'Check this number on the Phone numbers page'),
     })),
-    {
-      key: 'twilio',
-      label: 'Workspace number · Twilio',
-      route: { provider: 'twilio' },
-      ready: !!health?.twilio_configured,
-      setup: 'Twilio account + number in .env',
-    },
-    {
-      key: 'exotel',
-      label: 'Workspace number · Exotel',
-      route: { provider: 'exotel' },
-      ready: !!health?.exotel_configured,
-      setup: 'Exotel account + ExoPhone + flow in .env',
-    },
+    // The workspace number (.env) is the administrator's; client logins call from their own numbers.
+    ...(isAdmin
+      ? [
+          {
+            key: 'twilio',
+            label: 'Workspace number · Twilio',
+            route: { provider: 'twilio' },
+            ready: !!health?.twilio_configured,
+            setup: 'Twilio account + number in .env',
+          } as From,
+          {
+            key: 'exotel',
+            label: 'Workspace number · Exotel',
+            route: { provider: 'exotel' },
+            ready: !!health?.exotel_configured,
+            setup: 'Exotel account + ExoPhone + flow in .env',
+          } as From,
+        ]
+      : []),
   ]
-  const [fromKey, setFromKey] = useState(() => (options.find((o) => o.ready) ?? options[0]).key)
-  const from = options.find((o) => o.key === fromKey) ?? options[0]
+  const [fromKey, setFromKey] = useState(() => (options.find((o) => o.ready) ?? options[0])?.key ?? '')
+  const from: From = options.find((o) => o.key === fromKey) ??
+    options[0] ?? { key: '', label: 'No number', route: { line_id: '' }, ready: false, setup: 'Add your own number on the Phone numbers page' }
   const [to, setTo] = useState('+91')
   const [status, setStatus] = useState('')
   const [error, setError] = useState('')
@@ -69,8 +77,8 @@ export function PhoneTest({
   }
 
   const items: [boolean | undefined, string][] = [
-    [providersReady, "API keys for this agent's providers"],
-    [publicUrl, `Public URL ${health?.public_base_url ? `(${health.public_base_url})` : '(PUBLIC_BASE_URL)'}`],
+    [providersReady, isAdmin ? "API keys for this agent's providers" : 'Voice service available'],
+    [publicUrl, isAdmin ? `Public URL ${health?.public_base_url ? `(${health.public_base_url})` : '(PUBLIC_BASE_URL)'}` : 'Server reachable by phone networks'],
     [from.ready, from.ready ? `Calling from ${from.label}` : from.setup],
   ]
 
@@ -88,9 +96,10 @@ export function PhoneTest({
         ))}
       </ul>
       <span className="label-sm">Call from</span>
-      <select value={from.key} onChange={(e) => setFromKey(e.target.value)} style={{ marginBottom: 16, width: '100%' }}>
+      <select value={from.key} onChange={(e) => setFromKey(e.target.value)} style={{ marginBottom: 16, width: '100%' }} disabled={options.length === 0}>
+        {options.length === 0 && <option value="">No phone numbers yet</option>}
         {lines.length > 0 && (
-          <optgroup label="Client's numbers">
+          <optgroup label={isAdmin ? "Client's numbers" : 'Your numbers'}>
             {options
               .filter((o) => o.key.startsWith('line:'))
               .map((o) => (
@@ -101,16 +110,18 @@ export function PhoneTest({
               ))}
           </optgroup>
         )}
-        <optgroup label="Workspace">
-          {options
-            .filter((o) => !o.key.startsWith('line:'))
-            .map((o) => (
-              <option key={o.key} value={o.key}>
-                {o.label}
-                {o.ready ? '' : ' (not set up)'}
-              </option>
-            ))}
-        </optgroup>
+        {isAdmin && (
+          <optgroup label="Workspace">
+            {options
+              .filter((o) => !o.key.startsWith('line:'))
+              .map((o) => (
+                <option key={o.key} value={o.key}>
+                  {o.label}
+                  {o.ready ? '' : ' (not set up)'}
+                </option>
+              ))}
+          </optgroup>
+        )}
       </select>
       <span className="label-sm">Number to call</span>
       <div className="composer" style={{ marginTop: 0 }}>
@@ -148,25 +159,33 @@ export function PhoneTest({
           ))}
         </ul>
       )}
-      <p className="muted small" style={{ marginBottom: 10 }}>
-        The client's own numbers pick their agent on the Clients page. One agent answers calls to the workspace number.
-      </p>
-      <button
-        className={`btn ${isInbound ? 'btn-soft' : 'btn-secondary'}`}
-        onClick={async () => {
-          await api.setInbound(agent.id)
-          setStatus('This agent now answers inbound calls to the workspace number.')
-        }}
-        disabled={isInbound}
-      >
-        {isInbound ? (
-          <>
-            <Icon name="check" size={14} /> Answers the workspace number
-          </>
-        ) : (
-          'Use for the workspace number'
-        )}
-      </button>
+      {!isAdmin ? (
+        <p className="muted small">
+          {answers.length ? '' : 'This agent doesn’t answer any number yet. '}Choose which agent answers each of your numbers on the Phone numbers page.
+        </p>
+      ) : (
+        <>
+          <p className="muted small" style={{ marginBottom: 10 }}>
+            The client's own numbers pick their agent on the Clients page. One agent answers calls to the workspace number.
+          </p>
+          <button
+            className={`btn ${isInbound ? 'btn-soft' : 'btn-secondary'}`}
+            onClick={async () => {
+              await api.setInbound(agent.id)
+              setStatus('This agent now answers inbound calls to the workspace number.')
+            }}
+            disabled={isInbound}
+          >
+            {isInbound ? (
+              <>
+                <Icon name="check" size={14} /> Answers the workspace number
+              </>
+            ) : (
+              'Use for the workspace number'
+            )}
+          </button>
+        </>
+      )}
     </>
   )
 }

@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { Navigate } from '@/app/routes'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { Avatar, Badge, EmptyState, IconChip, PageHead } from '@/components/ui'
 import type { Catalog, Client, Health } from '@/lib/api'
@@ -7,6 +8,7 @@ import { timeAgo } from '@/lib/format'
 
 /** All agents as cards, with search and a language filter. */
 export function AgentsPage({ clients, catalog, health, navigate }: { clients: Client[]; catalog: Catalog | null; health: Health | null; navigate: Navigate }) {
+  const { isAdmin } = useSession()
   const [query, setQuery] = useState('')
   const [language, setLanguage] = useState('')
   const rows = clients.flatMap((client) => client.agents.map((agent) => ({ client, agent })))
@@ -22,9 +24,13 @@ export function AgentsPage({ clients, catalog, health, navigate }: { clients: Cl
   return (
     <>
       <PageHead
-        eyebrow="Build"
+        eyebrow={isAdmin ? 'Build' : 'Workspace'}
         title="Agents"
-        description="Every voice agent in the workspace. Open one to edit its prompt, voice and tools, and test it live."
+        description={
+          isAdmin
+            ? 'Every voice agent on the platform, across all clients. Open one to edit its prompt, voice and tools, and test it live.'
+            : 'Your voice agents. Open one to edit its prompt, voice and tools, and test it live.'
+        }
         actions={
           <button className="btn btn-primary" onClick={() => navigate({ page: 'new' })}>
             <Icon name="plus" /> Create agent
@@ -43,7 +49,7 @@ export function AgentsPage({ clients, catalog, health, navigate }: { clients: Cl
               </button>
             }
           >
-            Create a client and its first voice agent in one step.
+            {isAdmin ? 'Onboard a client to create its first voice agent.' : 'Create your first voice agent and test it in the browser in seconds.'}
           </EmptyState>
         </div>
       ) : (
@@ -52,7 +58,7 @@ export function AgentsPage({ clients, catalog, health, navigate }: { clients: Cl
             <div className="table-toolbar" style={{ borderBottom: 0 }}>
               <div className="input-icon">
                 <Icon name="search" size={15} />
-                <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search agents or clients" />
+                <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={isAdmin ? 'Search agents or clients' : 'Search agents'} />
               </div>
               <select value={language} onChange={(e) => setLanguage(e.target.value)} aria-label="Language">
                 <option value="">All languages</option>
@@ -88,9 +94,9 @@ export function AgentsPage({ clients, catalog, health, navigate }: { clients: Cl
                       <Avatar name={agent.name} seed={agent.id} size="lg" square />
                       <div className="grow">
                         <h3 className="truncate">{agent.name}</h3>
-                        <span className="client">{client.name}</span>
+                        <span className="client">{isAdmin ? client.name : `${catalog?.languages[agent.config.language] ?? agent.config.language} · v${agent.version}`}</span>
                       </div>
-                      {health?.inbound_agent_id === agent.id && (
+                      {(health?.inbound_agent_id === agent.id || client.phone_lines.some((l) => l.inbound_agent_id === agent.id)) && (
                         <Badge tone="brand" icon="inbound" title="Answers inbound calls">
                           Inbound
                         </Badge>
@@ -127,7 +133,7 @@ export function AgentsPage({ clients, catalog, health, navigate }: { clients: Cl
               <button className="agent-card new" onClick={() => navigate({ page: 'new' })}>
                 <IconChip icon="plus" size="lg" />
                 <strong>Create a new agent</strong>
-                <span className="small">For a new or existing client</span>
+                <span className="small">{isAdmin ? 'For an existing client' : 'Same voice setup as your other agents'}</span>
               </button>
             </div>
           )}

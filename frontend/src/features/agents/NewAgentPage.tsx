@@ -1,11 +1,14 @@
 import { useState } from 'react'
 import type { Navigate } from '@/app/routes'
-import { Field, PageHead, Section, Spinner, Tabs } from '@/components/ui'
-import { api, type AgentConfig, type Catalog, type Client, type ClientFields } from '@/lib/api'
+import { useSession } from '@/app/session'
+import { Icon } from '@/components/Icon'
+import { EmptyState, Field, PageHead, Section, Spinner, Tabs } from '@/components/ui'
+import { api, type AgentConfig, type Catalog, type Client } from '@/lib/api'
 import { AgentConfigForm } from './config/AgentConfigForm'
 import { CONFIG_TABS, type ConfigTab } from './config/tabs'
 
-/** Create an agent for an existing client, or a new client and its first agent. */
+/** Create an agent. The administrator picks the client (new clients go through onboarding); a client
+ *  login creates it for itself, on the same providers as its other agents (the server enforces that). */
 export function NewAgentPage({
   clients,
   catalog,
@@ -19,61 +22,67 @@ export function NewAgentPage({
   navigate: Navigate
   onCreated: (clientId: string, agentId: string) => Promise<void>
 }) {
+  const { isAdmin } = useSession()
   // App keys this page by presetClientId, so a different preset remounts it with fresh state.
-  const [mode, setMode] = useState<'existing' | 'new'>(presetClientId || clients.length > 0 ? 'existing' : 'new')
   const [clientId, setClientId] = useState(presetClientId ?? clients[0]?.id ?? '')
-  const [client, setClient] = useState<ClientFields>({ name: '', industry: '', contact_name: '', contact_phone: '', notes: '' })
   const [agentName, setAgentName] = useState('Voice agent')
-  const [config, setConfig] = useState<AgentConfig>(catalog.defaults)
+  const [config, setConfig] = useState<AgentConfig>(() => startingConfig(catalog, clients.find((c) => c.id === (presetClientId ?? clients[0]?.id))))
   const [tab, setTab] = useState<ConfigTab>('prompt')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const tabs = isAdmin ? CONFIG_TABS : CONFIG_TABS.filter((t) => t.id !== 'providers')
 
-  const valid = agentName.trim() && (mode === 'existing' ? Boolean(clientId) : Boolean(client.name.trim()))
+  const valid = Boolean(agentName.trim() && clientId)
 
   const submit = async () => {
     setSaving(true)
     setError('')
     try {
-      if (mode === 'existing') {
-        const agent = await api.addAgent(clientId, agentName.trim(), config)
-        await onCreated(clientId, agent.id)
-      } else {
-        const created = await api.createClient(client, { name: agentName.trim(), config })
-        await onCreated(created.id, created.agents[0].id)
-      }
+      const agent = await api.addAgent(clientId, agentName.trim(), config)
+      await onCreated(clientId, agent.id)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
       setSaving(false)
     }
   }
 
-  return (
-    <div style={{ maxWidth: 940 }}>
-      <PageHead eyebrow="Build" title="Create agent" description="Choose who the agent works for, then configure how it talks. You can change everything later." />
-
-      <div className="card" style={{ marginBottom: 20 }}>
-        <Section
-          icon="building"
-         
-          title="Client"
-          description="The business this agent answers calls for."
-          aside={
-            clients.length > 0 && (
-              <div className="segmented">
-                <button className={mode === 'existing' ? 'active' : ''} onClick={() => setMode('existing')}>
-                  Existing client
-                </button>
-                <button className={mode === 'new' ? 'active' : ''} onClick={() => setMode('new')}>
-                  New client
-                </button>
-              </div>
-            )
+  if (isAdmin && clients.length === 0) {
+    return (
+      <div className="card">
+        <EmptyState
+          icon="users"
+          title="Onboard a client first"
+          action={
+            <button className="btn btn-primary" onClick={() => navigate({ page: 'onboard' })}>
+              <Icon name="plus" /> Onboard client
+            </button>
           }
         >
-          {mode === 'existing' ? (
-            <Field label="Client" wide>
-              <select value={clientId} onChange={(e) => setClientId(e.target.value)}>
+          Every agent belongs to a client. Onboarding creates the client, its portal login and its first agent together.
+        </EmptyState>
+      </div>
+    )
+  }
+
+  return (
+    <div style={{ maxWidth: 940 }}>
+      <PageHead
+        eyebrow="Build"
+        title="Create agent"
+        description={isAdmin ? 'Choose the client, then configure how the agent talks. You can change everything later.' : 'Configure how your new agent talks. You can change everything later.'}
+      />
+
+      <div className="card" style={{ marginBottom: 20 }}>
+        {isAdmin && (
+          <Section icon="building" title="Client" description="The business this agent answers calls for.">
+            <Field label="Client" wide hint={<>New client? <button type="button" className="row-link" style={{ display: 'inline' }} onClick={() => navigate({ page: 'onboard' })}>Onboard them</button> to set up their login and first agent together.</>}>
+              <select
+                value={clientId}
+                onChange={(e) => {
+                  setClientId(e.target.value)
+                  setConfig(startingConfig(catalog, clients.find((c) => c.id === e.target.value)))
+                }}
+              >
                 {clients.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
@@ -82,34 +91,16 @@ export function NewAgentPage({
                 ))}
               </select>
             </Field>
-          ) : (
-            <>
-              <Field label="Client name *">
-                <input value={client.name} autoFocus onChange={(e) => setClient({ ...client, name: e.target.value })} placeholder="Acme Store" />
-              </Field>
-              <Field label="Industry">
-                <input value={client.industry} onChange={(e) => setClient({ ...client, industry: e.target.value })} placeholder="E-commerce" />
-              </Field>
-              <Field label="Contact name">
-                <input value={client.contact_name} onChange={(e) => setClient({ ...client, contact_name: e.target.value })} />
-              </Field>
-              <Field label="Contact phone">
-                <input value={client.contact_phone} onChange={(e) => setClient({ ...client, contact_phone: e.target.value })} inputMode="tel" />
-              </Field>
-              <Field label="Notes" wide>
-                <textarea rows={2} value={client.notes} onChange={(e) => setClient({ ...client, notes: e.target.value })} />
-              </Field>
-            </>
-          )}
-        </Section>
+          </Section>
+        )}
         <Section icon="bot" title="Agent" description="A name your team will recognise, e.g. “Sales & support” or “Payment reminders”." single>
           <Field label="Agent name *">
-            <input value={agentName} onChange={(e) => setAgentName(e.target.value)} />
+            <input value={agentName} onChange={(e) => setAgentName(e.target.value)} autoFocus={!isAdmin} />
           </Field>
         </Section>
       </div>
 
-      <Tabs items={CONFIG_TABS} value={tab} onChange={setTab} />
+      <Tabs items={tabs} value={tab} onChange={setTab} />
       <div className="card">
         <AgentConfigForm catalog={catalog} value={config} onChange={setConfig} tab={tab} />
       </div>
@@ -132,4 +123,20 @@ export function NewAgentPage({
       </div>
     </div>
   )
+}
+
+/** A new agent starts from the defaults, on the providers, language and voice of the client's first agent. */
+function startingConfig(catalog: Catalog, client: Client | undefined): AgentConfig {
+  const first = client?.agents[0]?.config
+  if (!first) return catalog.defaults
+  return {
+    ...catalog.defaults,
+    stt_provider: first.stt_provider,
+    llm_provider: first.llm_provider,
+    tts_provider: first.tts_provider,
+    language: first.language,
+    auto_detect_language: first.auto_detect_language,
+    voice: first.voice,
+    turn_detection: first.turn_detection,
+  }
 }

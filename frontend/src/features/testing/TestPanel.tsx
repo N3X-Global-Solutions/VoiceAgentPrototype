@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import type { Agent, Catalog, Health, PhoneLine } from '@/lib/api'
 import { PART_LABEL, missingKeys, providerName } from '@/lib/providers'
@@ -24,6 +25,7 @@ export function TestPanel({
   onCallEnded: () => void
   onChangeProviders: () => void
 }) {
+  const { isAdmin } = useSession()
   const [tab, setTab] = useState<'browser' | 'chat' | 'phone'>('browser')
   // Calls use the saved config, so readiness follows the saved providers, not unsaved edits.
   const missing = missingKeys(catalog, health, agent.config)
@@ -59,25 +61,27 @@ export function TestPanel({
         </div>
       </div>
       <div className="panel-body">
-        <div className="stack-strip" aria-label="Providers this test uses">
-          {parts.map(([kind, id]) => (
-            <span key={kind} className="stack-part" title={PART_LABEL[kind]}>
-              {kind === 'stt' ? 'STT' : kind === 'llm' ? 'AI' : 'Voice'} <b>{providerName(catalog, id)}</b>
-            </span>
-          ))}
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onChangeProviders} title="Choose providers">
-            <Icon name="sliders" size={13} /> Change
-          </button>
-        </div>
+        {isAdmin && (
+          <div className="stack-strip" aria-label="Providers this test uses">
+            {parts.map(([kind, id]) => (
+              <span key={kind} className="stack-part" title={PART_LABEL[kind]}>
+                {kind === 'stt' ? 'STT' : kind === 'llm' ? 'AI' : 'Voice'} <b>{providerName(catalog, id)}</b>
+              </span>
+            ))}
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onChangeProviders} title="Choose providers">
+              <Icon name="sliders" size={13} /> Change
+            </button>
+          </div>
+        )}
         {missing.length > 0 && (
           <div className="banner tone-red">
             <Icon name="alert" />
             <span className="grow">
-              Add {missing.join(' and ')} to the server's .env to test with these providers.
+              {isAdmin ? `Add ${missing.join(' and ')} to the server's .env to test with these providers.` : "Test calls with this agent aren't available right now. Contact your administrator."}
             </span>
           </div>
         )}
-        {lowCredit.map(({ id, credit }) => (
+        {isAdmin && lowCredit.map(({ id, credit }) => (
           <div key={id} className={`banner tone-${credit!.status === 'empty' ? 'red' : 'amber'}`}>
             <Icon name="coins" />
             <span className="grow">

@@ -1,19 +1,20 @@
 import { useEffect, useState } from 'react'
 import { Spinner } from '@/components/ui'
 import { LoginPage } from '@/features/auth/LoginPage'
-import { api, UNAUTHORIZED_EVENT } from '@/lib/api'
+import { api, UNAUTHORIZED_EVENT, type Me } from '@/lib/api'
 import { AppShell } from './AppShell'
+import { SessionContext } from './session'
 
-type Auth = { state: 'loading' } | { state: 'out' } | { state: 'in'; email: string }
+type Auth = { state: 'loading' } | { state: 'out' } | { state: 'in'; me: Me }
 
-/** Auth gate: the sign-in page until there is a session, then the console. */
+/** Auth gate: the sign-in page until there is a session, then the admin console or the client portal. */
 export default function App() {
   const [auth, setAuth] = useState<Auth>({ state: 'loading' })
 
   useEffect(() => {
     api
       .me()
-      .then((r) => setAuth({ state: 'in', email: r.email }))
+      .then((me) => setAuth({ state: 'in', me }))
       .catch(() => setAuth({ state: 'out' }))
     const onExpired = () => setAuth({ state: 'out' })
     window.addEventListener(UNAUTHORIZED_EVENT, onExpired)
@@ -27,14 +28,17 @@ export default function App() {
       </div>
     )
   }
-  if (auth.state === 'out') return <LoginPage onSignedIn={(email) => setAuth({ state: 'in', email })} />
+  if (auth.state === 'out') return <LoginPage onSignedIn={(me) => setAuth({ state: 'in', me })} />
   return (
-    <AppShell
-      email={auth.email}
-      onSignOut={async () => {
-        await api.logout().catch(() => {})
-        setAuth({ state: 'out' })
-      }}
-    />
+    <SessionContext.Provider value={{ me: auth.me, isAdmin: auth.me.role === 'admin' }}>
+      {/* Keyed by account, so switching accounts never shows the previous account's data. */}
+      <AppShell
+        key={`${auth.me.role}:${auth.me.email}`}
+        onSignOut={async () => {
+          await api.logout().catch(() => {})
+          setAuth({ state: 'out' })
+        }}
+      />
+    </SessionContext.Provider>
   )
 }

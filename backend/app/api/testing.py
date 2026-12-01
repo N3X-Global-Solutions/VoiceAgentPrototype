@@ -14,6 +14,7 @@ from app.agents.models import LANGUAGES, SCRIPTS, AgentConfig
 from app.agents.tools import openai_tools, run_http_tool
 from app.api.deps import agent_or_404
 from app.core.db import UsageCharge, get_session
+from app.core.security import Principal, principal
 from app.core.errors import NO_LLM_KEY, public_error
 from app.providers import catalog
 from app.providers.factory import chat_request
@@ -31,12 +32,14 @@ class TranslateIn(BaseModel):
 
 
 @router.post("/api/agents/{agent_id}/chat")
-async def chat(agent_id: str, body: ChatIn, db: Session = Depends(get_session)):
+async def chat(agent_id: str, body: ChatIn, who: Principal = Depends(principal), db: Session = Depends(get_session)):
     """Test the agent in text: same prompt and tools as a call, no audio (~Rs 0.01-0.05 per turn)."""
-    agent = agent_or_404(db, agent_id)
+    agent = agent_or_404(db, agent_id, who)
     cfg = AgentConfig.model_validate(agent.config)
     provider = cfg.llm_provider
     if not catalog.configured(provider):
+        if not who.is_admin:
+            raise HTTPException(400, "This agent's AI service isn't available right now. Contact your administrator.")
         raise HTTPException(400, f"This agent's AI model needs {catalog.providers()[provider]['key_env']} in the server's .env.")
     history = [m for m in body.messages[-20:] if m.get("role") in ("user", "assistant")]
     messages: list[dict] = [
@@ -86,7 +89,7 @@ async def chat(agent_id: str, body: ChatIn, db: Session = Depends(get_session)):
         "tool_calls": tool_log,
         "ended": ended,
         "latency_ms": round((time.perf_counter() - started) * 1000),
-        "cost_inr": round(cost, 4),
+        "cost_inr": round(cost, 4) if who.is_admin else None,  # provider cost is admin-only
     }
 
 

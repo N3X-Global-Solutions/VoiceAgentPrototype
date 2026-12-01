@@ -1,21 +1,35 @@
-"""Session tokens and the API guard. The login routes that issue tokens are in app.api.auth.
+"""Sign-in sessions, roles and the API guard. The login routes that issue tokens are in app.api.auth.
 
-The cookie holds "<email>|<expiry>|<signature>", HMAC-SHA256-signed with SESSION_SECRET, so no
-session table is needed. It is HttpOnly (JavaScript can't read it) and SameSite=Lax, and it is
-marked Secure when the request came in over HTTPS (via the reverse proxy).
+Two kinds of account sign in:
+- the administrator: ADMIN_EMAIL / ADMIN_PASSWORD from .env. Sees and manages every client.
+- client logins (ClientUser rows): see and manage only their own client's agents, numbers and calls.
+
+The cookie holds "<subject>|<epoch>|<expiry>|<signature>", HMAC-SHA256-signed with SESSION_SECRET,
+so no session table is needed. subject is "admin:<email>" or "client:<login id>"; epoch is the
+login's session_epoch, bumped when its password changes or it is disabled, which ends its sessions.
+The cookie is HttpOnly (JavaScript can't read it) and SameSite=Lax, and it is marked Secure when the
+request came in over HTTPS (via the reverse proxy).
+
+Client logins are denied by default: they may call only the routes in CLIENT_ROUTES, and those
+routes check that the agent, number or call belongs to the login's client (app.api.deps).
 """
 
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 import time
+from dataclasses import dataclass
+from typing import Literal
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
+from sqlmodel import Session
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core import config
+from app.core.db import Client, ClientUser, engine
 
 COOKIE_NAME = "vas_session"
 
@@ -23,7 +37,7 @@ COOKIE_NAME = "vas_session"
 # - health/login/logout/me: the login page needs them before anyone is signed in.
 # - demo/order-status: the agent itself calls this mock tool over HTTP during calls.
 # Telephony webhooks (/telephony/*, /ws/telephony*) are outside /api, so they stay
-# reachable by Twilio and Exotel.
+# reachable by Twilio, Exotel and Plivo.
 PUBLIC_API_PATHS = {
     "/api/healthz",
     "/api/auth/login",
@@ -31,6 +45,102 @@ PUBLIC_API_PATHS = {
     "/api/auth/me",
     "/api/demo/order-status",
 }
+
+# The only routes a client login may call (method, path). Each one also checks ownership.
+# Anything not listed (usage & credits, creating/deleting clients, managing logins, the workspace
+# phone number...) is administrator-only.
+_ID = r"[A-Za-z0-9_-]+"
+CLIENT_ROUTES: list[tuple[set[str], re.Pattern[str]]] = [
+    ({"POST"}, re.compile(r"/api/auth/password")),
+    ({"GET"}, re.compile(r"/api/health")),
+    ({"GET"}, re.compile(r"/api/catalog")),
+    ({"GET"}, re.compile(r"/api/clients")),
+    ({"GET"}, re.compile(rf"/api/clients/{_ID}")),
+    ({"POST"}, re.compile(rf"/api/clients/{_ID}/agents")),
+    ({"POST"}, re.compile(rf"/api/clients/{_ID}/phone-lines")),
+    ({"GET", "PUT"}, re.compile(rf"/api/agents/{_ID}")),
+    ({"POST"}, re.compile(rf"/api/agents/{_ID}/chat")),
+    ({"POST", "PATCH"}, re.compile(rf"/api/agents/{_ID}/offer")),
+    ({"POST"}, re.compile(rf"/api/agents/{_ID}/phone-call")),
+    ({"PUT", "DELETE"}, re.compile(rf"/api/phone-lines/{_ID}")),
+    ({"POST"}, re.compile(rf"/api/phone-lines/{_ID}/check")),
+    ({"GET"}, re.compile(r"/api/calls")),
+    ({"GET"}, re.compile(rf"/api/calls/{_ID}")),
+    ({"POST"}, re.compile(r"/api/translate")),
+]
+
+
+def client_may(method: str, path: str) -> bool:
+    return any(method in methods and pattern.fullmatch(path) for methods, pattern in CLIENT_ROUTES)
+
+
+# ---------------------------------------------------------------- who is signed in
+
+
+@dataclass(frozen=True)
+class Principal:
+    role: Literal["admin", "client"]
+    email: str
+    name: str = ""
+    client_id: str = ""  # client logins only
+    client_name: str = ""
+    login_id: str = ""
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+
+def me_payload(who: Principal) -> dict:
+    """What the UI needs to know about the signed-in account."""
+    return {
+        "email": who.email,
+        "role": who.role,
+        "name": who.name,
+        "client": {"id": who.client_id, "name": who.client_name} if who.client_id else None,
+    }
+
+
+# ---------------------------------------------------------------- passwords (client logins)
+
+_SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=32)
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${_b64(salt)}${_b64(digest)}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, n, r, p, salt, digest = stored.split("$")
+        if algo != "scrypt":
+            return False
+        expected = _unb64(digest)
+        actual = hashlib.scrypt(password.encode(), salt=_unb64(salt), n=int(n), r=int(r), p=int(p), dklen=len(expected))
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+# Checked against when the email is unknown, so a wrong email takes as long as a wrong password.
+_DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
+
+
+def check_password_or_dummy(password: str, stored: str | None) -> bool:
+    return verify_password(password, stored or _DUMMY_HASH) and stored is not None
+
+
+# ---------------------------------------------------------------- session tokens
 
 
 def _secret() -> bytes:
@@ -54,28 +164,81 @@ def _sign(payload: str) -> str:
     return base64.urlsafe_b64encode(mac).decode().rstrip("=")
 
 
-def make_token(email: str) -> str:
+def make_token(subject: str, epoch: int = 0) -> str:
     expires = int(time.time()) + config.SESSION_TTL_HOURS * 3600
-    payload = f"{email}|{expires}"
+    payload = f"{subject}|{epoch}|{expires}"
     return f"{payload}|{_sign(payload)}"
 
 
-def read_token(token: str | None) -> str | None:
-    """The signed-in email, or None if the token is missing, tampered with or expired."""
-    if not token or token.count("|") != 2:
-        return None
-    email, expires, signature = token.split("|")
-    if not hmac.compare_digest(signature, _sign(f"{email}|{expires}")):
-        return None
-    if not expires.isdigit() or int(expires) < time.time():
-        return None
-    if email.lower() != config.ADMIN_EMAIL.lower():  # admin email changed since login
-        return None
-    return email
+def admin_subject() -> str:
+    return f"admin:{config.ADMIN_EMAIL}"
 
 
-def current_user(request: Request) -> str | None:
-    return read_token(request.cookies.get(COOKIE_NAME))
+def client_subject(login: ClientUser) -> str:
+    return f"client:{login.id}"
+
+
+def _read_token(token: str | None) -> tuple[str, int] | None:
+    """(subject, epoch), or None if the token is missing, tampered with or expired."""
+    if not token or token.count("|") != 3:
+        return None  # includes tokens from before roles existed: those sign in again
+    subject, epoch, expires, signature = token.split("|")
+    if not hmac.compare_digest(signature, _sign(f"{subject}|{epoch}|{expires}")):
+        return None
+    if not expires.isdigit() or int(expires) < time.time() or not epoch.isdigit():
+        return None
+    return subject, int(epoch)
+
+
+def principal_from_token(token: str | None) -> Principal | None:
+    read = _read_token(token)
+    if read is None:
+        return None
+    subject, epoch = read
+    kind, _, ident = subject.partition(":")
+    if kind == "admin":
+        if ident.lower() != config.ADMIN_EMAIL.lower():  # admin email changed since login
+            return None
+        return Principal(role="admin", email=config.ADMIN_EMAIL, name="Administrator")
+    if kind == "client":
+        with Session(engine) as db:
+            login = db.get(ClientUser, ident)
+            if login is None or not login.active or login.session_epoch != epoch:
+                return None
+            client = db.get(Client, login.client_id)
+            if client is None:
+                return None
+            return Principal(
+                role="client",
+                email=login.email,
+                name=login.name or client.name,
+                client_id=client.id,
+                client_name=client.name,
+                login_id=login.id,
+            )
+    return None
+
+
+def current_principal(request: Request) -> Principal | None:
+    """The signed-in account. Resolved once by AuthMiddleware for protected /api routes."""
+    who = getattr(request.state, "principal", None)
+    return who if who is not None else principal_from_token(request.cookies.get(COOKIE_NAME))
+
+
+def principal(request: Request) -> Principal:
+    """FastAPI dependency: the signed-in account, or 401."""
+    who = current_principal(request)
+    if who is None:
+        raise HTTPException(401, "Not signed in")
+    return who
+
+
+def require_admin(request: Request) -> Principal:
+    """FastAPI dependency for administrator-only routes (the middleware already blocks clients)."""
+    who = principal(request)
+    if not who.is_admin:
+        raise HTTPException(403, "Only the administrator can do that.")
+    return who
 
 
 class AuthMiddleware:
@@ -89,7 +252,14 @@ class AuthMiddleware:
         if scope["type"] == "http":
             path = scope["path"]
             if path.startswith("/api/") and path not in PUBLIC_API_PATHS and scope["method"] != "OPTIONS":
-                if not read_token(Request(scope).cookies.get(COOKIE_NAME)):
+                who = principal_from_token(Request(scope).cookies.get(COOKIE_NAME))
+                if who is None:
                     await JSONResponse({"detail": "Not signed in"}, status_code=401)(scope, receive, send)
                     return
+                if not who.is_admin and not client_may(scope["method"], path):
+                    await JSONResponse({"detail": "Your account doesn't have access to this. Ask your administrator."}, status_code=403)(
+                        scope, receive, send
+                    )
+                    return
+                scope.setdefault("state", {})["principal"] = who
         await self.app(scope, receive, send)

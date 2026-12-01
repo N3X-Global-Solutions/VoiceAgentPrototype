@@ -1,5 +1,6 @@
 import { Fragment, useState } from 'react'
 import { Icon } from '@/components/Icon'
+import { useSession } from '@/app/session'
 import { Badge } from '@/components/ui'
 import { api, type Agent } from '@/lib/api'
 import { useAutoScroll } from './useAutoScroll'
@@ -12,6 +13,7 @@ export function ChatTest({ agent }: { agent: Agent }) {
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const { isAdmin } = useSession()
   const [spent, setSpent] = useState(0)
   const scrollRef = useAutoScroll(messages.length + (busy ? 1 : 0))
 
@@ -25,13 +27,13 @@ export function ChatTest({ agent }: { agent: Agent }) {
     setError('')
     try {
       const res = await api.chat(agent.id, next.map(({ role, content }) => ({ role, content })))
-      setSpent((s) => s + res.cost_inr)
+      setSpent((s) => s + (res.cost_inr ?? 0))
       setMessages([
         ...next,
         {
           role: 'assistant',
           content: res.reply + (res.ended ? ' · call ended' : ''),
-          meta: `${res.latency_ms} ms · ₹${res.cost_inr.toFixed(3)}`,
+          meta: res.cost_inr != null ? `${res.latency_ms} ms · ₹${res.cost_inr.toFixed(3)}` : `${res.latency_ms} ms`,
           tools: res.tool_calls.map((t) => `${t.name}(${JSON.stringify(t.arguments)}) → ${JSON.stringify(t.result).slice(0, 140)}`),
         },
       ])
@@ -45,8 +47,8 @@ export function ChatTest({ agent }: { agent: Agent }) {
   return (
     <>
       <div className="row between">
-        <span className="muted small">Same prompt and tools, no audio · ~₹0.01–0.05 / message</span>
-        <Badge tone="brand">₹{spent.toFixed(3)} spent</Badge>
+        <span className="muted small">{isAdmin ? 'Same prompt and tools, no audio · ~₹0.01–0.05 / message' : 'Same prompt and tools as a call, without audio'}</span>
+        {isAdmin && <Badge tone="brand">₹{spent.toFixed(3)} spent</Badge>}
       </div>
       <div className="bubbles" ref={scrollRef}>
         <div className="bubble agent">{agent.config.greeting}</div>

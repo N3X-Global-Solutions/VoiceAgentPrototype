@@ -20,8 +20,9 @@ from pipecat.transports.smallwebrtc.request_handler import (
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPIWebsocketTransport
 
-from app.api.deps import agent_or_404
+from app.api.deps import agent_or_404, line_or_404
 from app.core.db import Agent, CallSession, PhoneLine, engine, get_session, get_setting
+from app.core.security import Principal, principal
 from app.telephony import lines
 from app.telephony import providers as telephony
 from app.agents.models import AgentConfig
@@ -29,10 +30,12 @@ from app.providers.factory import missing_keys_message
 from app.voice.bot import run_agent_call
 
 
-def _require_provider_keys(agent: Agent) -> None:
+def _require_provider_keys(agent: Agent, who: Principal) -> None:
     """Refuse a call up front if the agent's providers have no API key, instead of a silent call."""
     message = missing_keys_message(AgentConfig.model_validate(agent.config))
     if message:
+        if not who.is_admin:  # clients don't see provider names or server settings
+            message = "Calls with this agent aren't available right now. Contact your administrator."
         raise HTTPException(400, message)
 
 router = APIRouter(tags=["live calls"])
@@ -57,10 +60,12 @@ class PhoneCallIn(BaseModel):
 
 
 @router.post("/api/agents/{agent_id}/offer")
-async def webrtc_offer(agent_id: str, request: SmallWebRTCRequest, background_tasks: BackgroundTasks):
+async def webrtc_offer(
+    agent_id: str, request: SmallWebRTCRequest, background_tasks: BackgroundTasks, who: Principal = Depends(principal)
+):
     with Session(engine) as db:
-        agent = agent_or_404(db, agent_id)
-    _require_provider_keys(agent)
+        agent = agent_or_404(db, agent_id, who)
+    _require_provider_keys(agent, who)
 
     async def on_connection(connection: SmallWebRTCConnection):
         transport = SmallWebRTCTransport(
@@ -79,13 +84,16 @@ async def webrtc_offer(agent_id: str, request: SmallWebRTCRequest, background_ta
             channel="browser",
             in_sample_rate=16000,
             out_sample_rate=24000,
+            hide_cost=not who.is_admin,
         )
 
     return await webrtc_handler.handle_web_request(request=request, webrtc_connection_callback=on_connection)
 
 
 @router.patch("/api/agents/{agent_id}/offer")
-async def webrtc_ice(agent_id: str, request: SmallWebRTCPatchRequest):
+async def webrtc_ice(agent_id: str, request: SmallWebRTCPatchRequest, who: Principal = Depends(principal)):
+    with Session(engine) as db:
+        agent_or_404(db, agent_id, who)
     await webrtc_handler.handle_patch_request(request)
     return {"status": "success"}
 
@@ -94,11 +102,13 @@ async def webrtc_ice(agent_id: str, request: SmallWebRTCPatchRequest):
 
 
 @router.post("/api/agents/{agent_id}/phone-call")
-async def phone_call(agent_id: str, body: PhoneCallIn, db: Session = Depends(get_session)):
-    agent = agent_or_404(db, agent_id)
-    _require_provider_keys(agent)
-    line = db.get(PhoneLine, body.line_id) if body.line_id else None
-    if body.line_id and (line is None or line.client_id != agent.client_id):
+async def phone_call(agent_id: str, body: PhoneCallIn, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    agent = agent_or_404(db, agent_id, who)
+    if not who.is_admin and not body.line_id:
+        raise HTTPException(403, "Call from one of your own phone numbers.")
+    _require_provider_keys(agent, who)
+    line = line_or_404(db, body.line_id, who) if body.line_id else None
+    if line is not None and line.client_id != agent.client_id:
         raise HTTPException(404, "That phone number doesn't belong to this agent's client.")
     call = CallSession(
         agent_id=agent.id,

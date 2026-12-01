@@ -1,4 +1,5 @@
-"""A client's own phone numbers (bring your own Exotel or Plivo account). See app.telephony.lines."""
+"""A client's own phone numbers (bring your own Exotel or Plivo account). See app.telephony.lines.
+A client login manages its own client's numbers; the per-minute rate stays the administrator's."""
 
 from typing import Literal
 
@@ -6,7 +7,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
-from app.core.db import Agent, Client, PhoneLine, get_session
+from app.api.deps import client_or_404, line_or_404
+from app.core.db import Agent, PhoneLine, get_session
+from app.core.security import Principal, principal
 from app.telephony import lines
 
 router = APIRouter(tags=["phone numbers"])
@@ -24,14 +27,7 @@ class PhoneLineIn(BaseModel):
     pulse_secs: int | None = Field(default=None, ge=1, le=600)
 
 
-def _line_or_404(db: Session, line_id: str) -> PhoneLine:
-    line = db.get(PhoneLine, line_id)
-    if not line:
-        raise HTTPException(404, "Phone number not found")
-    return line
-
-
-def _apply(db: Session, line: PhoneLine, body: PhoneLineIn) -> None:
+def _apply(db: Session, line: PhoneLine, body: PhoneLineIn, who: Principal) -> None:
     if body.inbound_agent_id:
         agent = db.get(Agent, body.inbound_agent_id)
         if not agent or agent.client_id != line.client_id:
@@ -49,18 +45,18 @@ def _apply(db: Session, line: PhoneLine, body: PhoneLineIn) -> None:
     line.inbound_agent_id = body.inbound_agent_id
     line.settings = {**settings, **kept}
     line.secrets = lines.encrypt(secrets)
-    line.price_per_min = body.price_per_min
-    line.pulse_secs = body.pulse_secs
+    if who.is_admin:  # the line's cost rate is the administrator's setting
+        line.price_per_min = body.price_per_min
+        line.pulse_secs = body.pulse_secs
 
 
 @router.post("/api/clients/{client_id}/phone-lines", status_code=201)
-async def add_line(client_id: str, body: PhoneLineIn, db: Session = Depends(get_session)):
+async def add_line(client_id: str, body: PhoneLineIn, who: Principal = Depends(principal), db: Session = Depends(get_session)):
     """Save the number, then check it (and connect it, for Plivo). It is saved even if the check
     fails, so the status can say what to fix."""
-    if not db.get(Client, client_id):
-        raise HTTPException(404, "Client not found")
+    client_or_404(db, who, client_id)
     line = PhoneLine(client_id=client_id, provider=body.provider, number="")
-    _apply(db, line, body)
+    _apply(db, line, body, who)
     await lines.check_and_connect(line)
     db.add(line)
     db.commit()
@@ -69,12 +65,12 @@ async def add_line(client_id: str, body: PhoneLineIn, db: Session = Depends(get_
 
 
 @router.put("/api/phone-lines/{line_id}")
-async def update_line(line_id: str, body: PhoneLineIn, db: Session = Depends(get_session)):
-    line = _line_or_404(db, line_id)
+async def update_line(line_id: str, body: PhoneLineIn, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    line = line_or_404(db, line_id, who)
     if body.provider != line.provider:
         raise HTTPException(422, "A number can't change provider. Remove it and add it again.")
     before = line.model_copy()
-    _apply(db, line, body)
+    _apply(db, line, body, who)
     warning = ""
     moved = not lines.same_number(before.number, line.number) or before.settings.get("auth_id") != line.settings.get("auth_id")
     if line.provider == "plivo" and moved and before.settings.get("app_id"):
@@ -91,8 +87,8 @@ async def update_line(line_id: str, body: PhoneLineIn, db: Session = Depends(get
 
 
 @router.post("/api/phone-lines/{line_id}/check")
-async def check_line(line_id: str, db: Session = Depends(get_session)):
-    line = _line_or_404(db, line_id)
+async def check_line(line_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    line = line_or_404(db, line_id, who)
     await lines.check_and_connect(line)
     db.add(line)
     db.commit()
@@ -101,9 +97,9 @@ async def check_line(line_id: str, db: Session = Depends(get_session)):
 
 
 @router.delete("/api/phone-lines/{line_id}")
-async def delete_line(line_id: str, db: Session = Depends(get_session)):
+async def delete_line(line_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
     """Remove the number. For Plivo, give the number back its previous application first."""
-    line = _line_or_404(db, line_id)
+    line = line_or_404(db, line_id, who)
     warning = await lines.disconnect_plivo(line) if line.provider == "plivo" else ""
     db.delete(line)
     db.commit()

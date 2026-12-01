@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { Avatar, Badge, Dot } from '@/components/ui'
 import type { CallSession } from '@/lib/api'
@@ -21,6 +22,7 @@ export function CallTable({
   onOpenAgent?: (ref: AgentRef) => void
   compact?: boolean
 }) {
+  const { isAdmin } = useSession() // provider cost is administrator-only
   const [openId, setOpenId] = useState<string | null>(null)
   const showAgent = Boolean(agents)
   // In a narrow card: no p95, and no turns column when the agent column is shown.
@@ -40,7 +42,7 @@ export function CallTable({
             <th className="num">Duration</th>
             {showTurns && <th className="num">Turns</th>}
             <th className="num">{compact ? 'Avg response' : 'Response avg / p95'}</th>
-            <th className="num">Cost</th>
+            {isAdmin && <th className="num">Cost</th>}
             <th aria-label="Open" />
           </tr>
         </thead>
@@ -71,7 +73,7 @@ export function CallTable({
                           <span className="cell-title" style={{ display: 'block' }}>
                             {ref.agentName}
                           </span>
-                          <span className="cell-sub">{ref.clientName}</span>
+                          {isAdmin && <span className="cell-sub">{ref.clientName}</span>}
                         </span>
                       </span>
                     ) : (
@@ -100,7 +102,7 @@ export function CallTable({
                     {!compact && <span className="muted">/ {ms(c.latency_p95_ms)}</span>}
                   </span>
                 </td>
-                <td className="num cell-title">{inr(c.cost_inr)}</td>
+                {isAdmin && <td className="num cell-title">{c.cost_inr != null ? inr(c.cost_inr) : '–'}</td>}
                 <td className="num faint" style={{ width: 36 }}>
                   <Icon name="chevronRight" size={16} />
                 </td>

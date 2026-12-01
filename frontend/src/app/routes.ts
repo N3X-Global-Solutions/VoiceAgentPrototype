@@ -1,4 +1,5 @@
 import type { ConfigTab } from '@/features/agents/config/tabs'
+import type { Role } from '@/lib/api'
 
 // The current page lives in the URL hash, so refresh, deep links and the back button work.
 
@@ -8,6 +9,8 @@ export type View =
   | { page: 'overview' }
   | { page: 'agents' }
   | { page: 'clients' }
+  | { page: 'onboard' }
+  | { page: 'numbers' }
   | { page: 'calls' }
   | { page: 'usage' }
   | { page: 'settings' }
@@ -15,6 +18,18 @@ export type View =
   | { page: 'agent'; clientId: string; agentId: string; tab: AgentTab }
 
 const AGENT_TABS: AgentTab[] = ['prompt', 'providers', 'voice', 'speech', 'call', 'tools', 'logs']
+
+// Pages only one kind of account has. The server enforces the same split on every request.
+const ADMIN_ONLY: View['page'][] = ['clients', 'onboard', 'usage']
+const CLIENT_ONLY: View['page'][] = ['numbers']
+
+/** The view, or the overview when this account can't open it (e.g. a client following an admin link). */
+export function allowedView(view: View, role: Role): View {
+  const blocked = role === 'admin' ? CLIENT_ONLY : ADMIN_ONLY
+  if (blocked.includes(view.page)) return { page: 'overview' }
+  if (role === 'client' && view.page === 'agent' && view.tab === 'providers') return { ...view, tab: 'prompt' }
+  return view
+}
 
 export function viewFromHash(hash = window.location.hash): View {
   const [page, a, b, c] = hash.replace(/^#\/?/, '').split('/')
@@ -28,7 +43,9 @@ export function viewFromHash(hash = window.location.hash): View {
     case 'new':
       return { page: 'new' }
     case 'clients':
-      return { page: 'clients' }
+      return a === 'onboard' ? { page: 'onboard' } : { page: 'clients' }
+    case 'numbers':
+      return { page: 'numbers' }
     case 'calls':
       return { page: 'calls' }
     case 'usage':
@@ -44,6 +61,8 @@ export function hashFor(view: View): string {
   switch (view.page) {
     case 'overview':
       return '#/'
+    case 'onboard':
+      return '#/clients/onboard'
     case 'new':
       return view.clientId ? `#/agents/new/${view.clientId}` : '#/agents/new'
     case 'agent':
