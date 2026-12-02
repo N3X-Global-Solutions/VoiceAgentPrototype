@@ -80,18 +80,21 @@ Every call also gets:
 
 URLs that clients enter (tool URLs, knowledge-base pages) must be public: requests to this server, localhost or private networks are refused (`app/core/netguard.py`; set `ALLOW_PRIVATE_TOOL_URLS=true` only for local development).
 
-### Integrations: Zoho CRM, Google Sheets, Google Calendar (client portal)
+### Integrations: Zoho CRM, Google Sheets, Google Calendar, Calendly (client portal)
 
-Clients connect their own accounts on **Integrations** (sidebar → Connect). N3X registers one OAuth app per provider; set its keys in `.env` (`ZOHO_CLIENT_ID/SECRET`, `GOOGLE_CLIENT_ID/SECRET`, `OAUTH_REDIRECT_BASE`, see `.env.example`) and register the redirect URLs listed there.
+Clients connect their own accounts on **Integrations** (sidebar → Connect). N3X registers one OAuth app per provider; set its keys in `.env` (`ZOHO_CLIENT_ID/SECRET`, `GOOGLE_CLIENT_ID/SECRET`, `CALENDLY_CLIENT_ID/SECRET`, `OAUTH_REDIRECT_BASE`, see `.env.example`) and register the redirect URLs listed there. A provider without keys shows "Not set up on this server yet".
 
 - **Zoho CRM**: leads are imported every `SYNC_INTERVAL_SECS` (and on "Sync now"). On the first import, leads already in Zoho arrive as "Already in CRM" and are never called automatically; leads created in Zoho afterwards with a "new" status (default: none / Not Contacted) arrive as **new**. After each call, the Lead Status is updated from the outcome, the AI summary is added as a Note, and captured details go to the Zoho fields the client mapped.
 - **Google Sheets**: one tab of a spreadsheet is the lead list (phone column required; other columns become `{{variables}}`). Rows already there are "existing" unless the client chooses to call them; rows added later are new. After each call, "Call status", "Call summary" and "Last called" columns are filled in.
 - **Google Calendar**: agents get `check_availability` and `book_appointment` tools on calls (and in the chat test), within the client's booking hours (India time). Bookings are created in the chosen calendar with the caller's name and phone.
+- **Calendly**: the same two tools, against one Calendly event type the client picks. Free times, buffers and limits come from Calendly; the booking is made through Calendly's Scheduling API, which emails the caller the invite, so the agent uses the lead's email or asks for it. The meeting location is taken from the event type ("you call them" uses the caller's number). Event types that take payment or have required questions the agent can't answer can't be chosen. If an agent may book with both calendars, it uses Calendly.
 - **Always-on campaigns** ("Keep running: call new leads as they arrive") call new CRM / sheet leads within minutes, inside calling hours.
 
 Write-backs are queued in the database (`SyncJob`) and retried; each integration's **Activity** shows them. Tokens are encrypted like phone credentials and never sent to the browser. Disconnecting revokes access; imported leads stay.
 
 Google caveat: while the OAuth consent screen is in **Testing**, only listed test users can connect and Google expires their access after 7 days (the card then shows "Connect again"). Sheets and Calendar scopes are "sensitive": publishing the app for everyone needs Google's verification.
+
+Calendly caveats: the app must have the scopes `users:read`, `event_types:read` and `scheduled_events:write` ticked in Calendly's developer portal. Calendly recommends a separate **Production** app for real customers (a Sandbox app is for development). Calendly limits API bookings per Calendly user: 5 a day on the Free plan, 100 a day on paid plans.
 
 ## 2. Credit guards (you have limited free credits)
 

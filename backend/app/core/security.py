@@ -44,9 +44,10 @@ PUBLIC_API_PATHS = {
     "/api/auth/logout",
     "/api/auth/me",
     "/api/demo/order-status",
-    # OAuth sign-ins come back here from Zoho/Google; they're checked by signed state + cookie.
+    # OAuth sign-ins come back here from Zoho/Google/Calendly; checked by signed state + cookie.
     "/api/integrations/zoho/callback",
     "/api/integrations/google/callback",
+    "/api/integrations/calendly/callback",
 }
 
 # The only routes a client login may call (method, path). Each one also checks ownership.
@@ -83,7 +84,7 @@ CLIENT_ROUTES: list[tuple[set[str], re.Pattern[str]]] = [
     ({"POST"}, re.compile(rf"/api/clients/{_ID}/knowledge")),
     ({"GET", "PUT", "DELETE"}, re.compile(rf"/api/knowledge/{_ID}")),
     ({"GET"}, re.compile(r"/api/integrations")),
-    ({"POST"}, re.compile(r"/api/integrations/(zoho_crm|google_sheets|google_calendar)/connect")),
+    ({"POST"}, re.compile(r"/api/integrations/(zoho_crm|google_sheets|google_calendar|calendly)/connect")),
     ({"PUT", "DELETE"}, re.compile(rf"/api/integrations/{_ID}")),
     ({"GET"}, re.compile(rf"/api/integrations/{_ID}/(options|activity)")),
     ({"POST"}, re.compile(rf"/api/integrations/{_ID}/sync")),

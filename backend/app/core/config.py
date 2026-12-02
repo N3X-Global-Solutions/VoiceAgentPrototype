@@ -62,10 +62,13 @@ CREDENTIALS_KEY = os.getenv("CREDENTIALS_KEY", "")
 # Connect and sign in to their own account. Register these redirect URLs with each provider:
 #   {OAUTH_REDIRECT_BASE}/api/integrations/zoho/callback     (Zoho API Console)
 #   {OAUTH_REDIRECT_BASE}/api/integrations/google/callback   (Google Cloud Console)
+#   {OAUTH_REDIRECT_BASE}/api/integrations/calendly/callback (Calendly developer portal)
 ZOHO_CLIENT_ID = os.getenv("ZOHO_CLIENT_ID", "").strip()
 ZOHO_CLIENT_SECRET = os.getenv("ZOHO_CLIENT_SECRET", "").strip()
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+CALENDLY_CLIENT_ID = os.getenv("CALENDLY_CLIENT_ID", "").strip()
+CALENDLY_CLIENT_SECRET = os.getenv("CALENDLY_CLIENT_SECRET", "").strip()
 # The address people open the app on (the sign-in comes back here). Defaults to PUBLIC_BASE_URL;
 # locally set it to http://localhost:5173 (dev UI) or http://localhost:7860.
 OAUTH_REDIRECT_BASE = (os.getenv("OAUTH_REDIRECT_BASE", "") or PUBLIC_BASE_URL).rstrip("/")

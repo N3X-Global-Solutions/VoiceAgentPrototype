@@ -6,7 +6,8 @@ chose to call them; rows added later arrive as "new". After a call, the row gets
 "Call summary" and "Last called" columns filled in (added to the header if missing).
 
 Calendar: agents get two tools on calls, check_availability and book_appointment, against one of
-the client's calendars, within its booking hours (India time).
+the client's calendars, within its booking hours (India time). (Calendly works the same way for the
+agent; see app.integrations.calendly.)
 """
 
 import re
@@ -272,26 +273,30 @@ async def _busy(db: Session, integration: Integration, start: datetime, end: dat
     return [(datetime.fromisoformat(b["start"].replace("Z", "+00:00")), datetime.fromisoformat(b["end"].replace("Z", "+00:00"))) for b in busy]
 
 
+def day_window(day: str, earliest: datetime, horizon: datetime) -> tuple[datetime, datetime]:
+    """The time range to look for free slots in: one day (YYYY-MM-DD, India time) or all of it."""
+    try:
+        d = datetime.strptime(day[:10], "%Y-%m-%d").replace(tzinfo=IST) if day else None
+    except ValueError:
+        d = None
+    return (max(earliest, d), min(horizon, d + timedelta(days=1))) if d else (earliest, horizon)
+
+
 async def free_slots(db: Session, integration: Integration, day: str = "", limit: int = 6) -> list[datetime]:
     s = integration.settings
     length = timedelta(minutes=int(s.get("duration_minutes", 30)))
-    earliest = now() + timedelta(hours=1)
-    horizon = now() + timedelta(days=int(s.get("horizon_days", 7)))
-    start, end = earliest, horizon
-    if day:
-        try:
-            d = datetime.strptime(day[:10], "%Y-%m-%d").replace(tzinfo=IST)
-        except ValueError:
-            d = None
-        if d is not None:
-            start, end = max(earliest, d), min(horizon, d + timedelta(days=1))
+    start, end = day_window(day, now() + timedelta(hours=1), now() + timedelta(days=int(s.get("horizon_days", 7))))
     if start >= end:
         return []
     busy = await _busy(db, integration, start, end)
     slots = [t for t in _candidates(s, start, end) if not any(t < b_end and t + length > b_start for b_start, b_end in busy)]
-    if day or len(slots) <= limit:
-        return slots[:limit]
-    # Spread suggestions over the coming days instead of listing one morning.
+    return slots[:limit] if day else spread(slots, limit)
+
+
+def spread(slots: list[datetime], limit: int) -> list[datetime]:
+    """Up to `limit` times spread over the coming days (two a day) instead of one morning's worth."""
+    if len(slots) <= limit:
+        return slots
     picked, per_day = [], {}
     for t in slots:
         key = t.astimezone(IST).date()

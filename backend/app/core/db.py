@@ -219,7 +219,7 @@ class Integration(SQLModel, table=True):
 
     id: str = Field(default_factory=_id, primary_key=True)
     client_id: str = Field(foreign_key="client.id", index=True)
-    provider: str  # zoho_crm | google_sheets | google_calendar
+    provider: str  # zoho_crm | google_sheets | google_calendar | calendly
     status: str = "connected"  # connected | error
     account: str = ""  # who is connected: Zoho organisation, Google email
     # Provider settings (non-secret): Zoho api/accounts domains, which statuses mean "new",

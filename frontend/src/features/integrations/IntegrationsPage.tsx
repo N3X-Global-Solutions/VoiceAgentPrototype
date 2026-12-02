@@ -6,12 +6,13 @@ import { api, type Client, type Integration, type IntegrationCard, type Integrat
 import { timeAgo } from '@/lib/format'
 import { ActivityModal } from './ActivityModal'
 import { CalendarSettingsModal } from './CalendarSettingsModal'
+import { CalendlySettingsModal } from './CalendlySettingsModal'
 import { SheetsSettingsModal } from './SheetsSettingsModal'
 import { ZohoSettingsModal } from './ZohoSettingsModal'
 
 type Key = IntegrationProvider | 'hubspot' | 'salesforce'
 
-// Official logos, in frontend/public/brands (Google, Zoho, HubSpot, Salesforce marks).
+// Official logos, in frontend/public/brands (Google, Zoho, Calendly, HubSpot, Salesforce marks).
 const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: string; what: string; does: [string, string] }> = {
   zoho_crm: {
     name: 'Zoho CRM',
@@ -49,14 +50,22 @@ const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: str
     what: 'Let your agents book appointments during calls.',
     does: ['Agents check your free times on the call', 'Bookings land in your calendar with the caller’s details'],
   },
+  calendly: {
+    name: 'Calendly',
+    logo: '/brands/calendly.svg',
+    kind: 'Scheduling',
+    what: 'Let your agents book callers into your Calendly.',
+    does: ['Agents offer your free Calendly times on the call', 'Calendly sends the caller the invite and reminders'],
+  },
 }
 
 const GROUPS: { title: string; text: string; items: Key[] }[] = [
   { title: 'CRM', text: 'Bring your leads in and keep your CRM up to date after every call.', items: ['zoho_crm', 'hubspot', 'salesforce'] },
-  { title: 'Google Workspace', text: 'Use a sheet as your lead list, and let agents book into your calendar.', items: ['google_sheets', 'google_calendar'] },
+  { title: 'Sheets and scheduling', text: 'Use a sheet as your lead list, and let agents book meetings during calls.', items: ['google_sheets', 'google_calendar', 'calendly'] },
 ]
 
 const SOON: Key[] = ['hubspot', 'salesforce']
+const BOOKING: IntegrationProvider[] = ['google_calendar', 'calendly'] // nothing to import
 
 /** What a connected integration is doing right now, as label/value rows (and whether it needs setup). */
 function facts(i: Integration): { rows: [string, string][]; setup?: string } {
@@ -65,6 +74,11 @@ function facts(i: Integration): { rows: [string, string][]; setup?: string } {
   if (i.provider === 'google_calendar') {
     const cal = String(s.calendar_id ?? 'primary')
     rows.push(['Books into', `${cal === 'primary' ? 'Main calendar' : cal} · ${s.duration_minutes ?? 30} min`])
+    return { rows }
+  }
+  if (i.provider === 'calendly') {
+    if (!s.event_type) return { rows, setup: 'Open Settings and choose the event type agents book callers into.' }
+    rows.push(['Books', `${String(s.event_type_name ?? 'Event')} · ${s.duration ?? '–'} min`])
     return { rows }
   }
   if (i.provider === 'google_sheets' && !s.spreadsheet_id) {
@@ -80,7 +94,7 @@ function facts(i: Integration): { rows: [string, string][]; setup?: string } {
   return { rows }
 }
 
-/** Client portal: connect Zoho CRM, Google Sheets and Google Calendar. */
+/** Client portal: connect Zoho CRM, Google Sheets, Google Calendar and Calendly. */
 export function IntegrationsPage({ clients, notice, navigate }: { clients: Client[]; notice?: { ok: boolean; text: string }; navigate: Navigate }) {
   const client = clients[0] // client logins only: their own client
   const [cards, setCards] = useState<IntegrationCard[] | null>(null)
@@ -143,6 +157,8 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
   }
 
   if (!client) return null
+
+  const connected = (p: IntegrationProvider) => cards?.some((c) => c.provider === p && c.integration?.status === 'connected') ?? false
 
   const card = (key: Key): ReactNode => {
     const brand = BRAND[key]
@@ -236,7 +252,7 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
               <button className={`btn btn-sm ${info?.setup ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setOpen({ kind: 'settings', integration: i })}>
                 <Icon name="settings" size={14} /> Settings
               </button>
-              {i.provider !== 'google_calendar' && (
+              {!BOOKING.includes(i.provider) && (
                 <>
                   <button className="btn btn-ghost btn-sm" disabled={!!busy || !!info?.setup} onClick={() => void run(`sync-${i.id}`, () => api.syncIntegration(i.id))}>
                     {busy === `sync-${i.id}` ? <Spinner /> : <Icon name="refresh" size={14} />} Sync now
@@ -297,7 +313,7 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
       {cards && cards.every((c) => !c.available) && (
         <div className="card">
           <EmptyState icon="link" tone="gray" title="Integrations aren't set up on this server yet">
-            Your administrator needs to add the Zoho and Google app keys to the server first.
+            Your administrator needs to add the Zoho, Google and Calendly app keys to the server first.
           </EmptyState>
         </div>
       )}
@@ -310,7 +326,24 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
         <SheetsSettingsModal integration={open.integration} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
       )}
       {open?.kind === 'settings' && open.integration.provider === 'google_calendar' && (
-        <CalendarSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
+        <CalendarSettingsModal
+          integration={open.integration}
+          client={client}
+          calendlyToo={connected('calendly')}
+          onClose={() => setOpen(null)}
+          onSaved={reload}
+          onDisconnect={() => disconnect(open.integration)}
+        />
+      )}
+      {open?.kind === 'settings' && open.integration.provider === 'calendly' && (
+        <CalendlySettingsModal
+          integration={open.integration}
+          client={client}
+          googleToo={connected('google_calendar')}
+          onClose={() => setOpen(null)}
+          onSaved={reload}
+          onDisconnect={() => disconnect(open.integration)}
+        />
       )}
     </>
   )

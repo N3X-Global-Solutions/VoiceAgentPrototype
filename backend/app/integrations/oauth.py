@@ -1,14 +1,19 @@
 """OAuth for integrations: N3X registers one app per provider (Zoho API Console, Google Cloud
-Console); each client signs in to its own account and approves. Refresh tokens are stored encrypted
-on the Integration and access tokens are refreshed when they expire.
+Console, Calendly developer portal); each client signs in to its own account and approves. Refresh
+tokens are stored encrypted on the Integration and access tokens are refreshed when they expire.
+Calendly's refresh tokens are single-use (each refresh returns a new one), so refreshes are
+serialised per connection.
 
 Security:
 - The state parameter is signed and carries a nonce that must match a short-lived HttpOnly cookie
   set when the client clicked Connect, so a sign-in can only finish in the browser that started it.
 - Zoho tells us which data centre the account is in (accounts-server, api_domain). Our client secret
   is sent there, so only real Zoho domains are accepted.
+- Calendly requires PKCE. The code verifier is derived from the nonce cookie with the server's
+  signing key, so it is never sent to the browser and needs no server-side storage.
 """
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -23,7 +28,7 @@ from loguru import logger
 from sqlmodel import Session
 
 from app.core import config, crypto
-from app.core.db import Integration
+from app.core.db import Integration, engine
 from app.core.security import SIGNING_KEY
 from app.outreach.leads import now
 
@@ -53,6 +58,12 @@ PROVIDERS: dict[str, dict] = {
             "https://www.googleapis.com/auth/calendar.events",
         ],
     },
+    "calendly": {
+        "name": "Calendly",
+        "app": "calendly",
+        # The Calendly app must have these scopes ticked in the developer portal.
+        "scopes": ["users:read", "event_types:read", "scheduled_events:write"],
+    },
 }
 
 NONCE_COOKIE = "vas_oauth"
@@ -69,6 +80,11 @@ GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 GOOGLE_REVOKE = "https://oauth2.googleapis.com/revoke"
 GOOGLE_USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
 
+CALENDLY_AUTH = "https://auth.calendly.com/oauth/authorize"
+CALENDLY_TOKEN = "https://auth.calendly.com/oauth/token"
+CALENDLY_REVOKE = "https://auth.calendly.com/oauth/revoke"
+CALENDLY_ME = "https://api.calendly.com/users/me"
+
 
 class OAuthError(Exception):
     """Connecting failed; the message is shown to the client."""
@@ -81,6 +97,8 @@ class ReconnectNeeded(Exception):
 def app_credentials(app: str) -> tuple[str, str]:
     if app == "zoho":
         return config.ZOHO_CLIENT_ID, config.ZOHO_CLIENT_SECRET
+    if app == "calendly":
+        return config.CALENDLY_CLIENT_ID, config.CALENDLY_CLIENT_SECRET
     return config.GOOGLE_CLIENT_ID, config.GOOGLE_CLIENT_SECRET
 
 
@@ -109,6 +127,15 @@ def new_nonce() -> str:
     return secrets.token_urlsafe(24)
 
 
+def pkce_verifier(nonce: str) -> str:
+    """PKCE code verifier (43 URL-safe chars) for the sign-in started with this nonce."""
+    return _b64(hmac.new(SIGNING_KEY, f"pkce|{nonce}".encode(), hashlib.sha256).digest())
+
+
+def pkce_challenge(verifier: str) -> str:
+    return _b64(hashlib.sha256(verifier.encode()).digest())
+
+
 def make_state(client_id: str, provider: str, nonce: str) -> str:
     payload = _b64(json.dumps({"c": client_id, "p": provider, "n": hashlib.sha256(nonce.encode()).hexdigest()[:32], "e": int(time.time()) + STATE_TTL_SECS}).encode())
     sig = _b64(hmac.new(SIGNING_KEY, f"oauth|{payload}".encode(), hashlib.sha256).digest())
@@ -134,9 +161,20 @@ def read_state(state: str, nonce: str | None) -> dict:
     return data
 
 
-def authorize_url(provider: str, state: str) -> str:
+def authorize_url(provider: str, state: str, nonce: str) -> str:
     info = PROVIDERS[provider]
     client_id, _ = app_credentials(info["app"])
+    if info["app"] == "calendly":
+        params = {
+            "client_id": client_id,
+            "response_type": "code",
+            "redirect_uri": redirect_uri("calendly"),
+            "scope": " ".join(info["scopes"]),
+            "state": state,
+            "code_challenge_method": "S256",
+            "code_challenge": pkce_challenge(pkce_verifier(nonce)),
+        }
+        return f"{CALENDLY_AUTH}?{urlencode(params)}"
     if info["app"] == "zoho":
         params = {
             "scope": ",".join(info["scopes"]),
@@ -169,11 +207,39 @@ def _save_tokens(integration: Integration, tokens: dict) -> None:
     integration.secrets = crypto.encrypt(stored)
 
 
-async def exchange_code(provider: str, code: str, params: dict[str, str]) -> tuple[dict, dict, str]:
+async def _exchange_calendly(http: httpx.AsyncClient, code: str, nonce: str) -> tuple[dict, dict, str]:
+    client_id, client_secret = app_credentials("calendly")
+    resp = await http.post(
+        CALENDLY_TOKEN,
+        auth=(client_id, client_secret),
+        data={"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri("calendly"), "client_id": client_id, "code_verifier": pkce_verifier(nonce)},
+    )
+    data = resp.json() if resp.content else {}
+    if resp.status_code >= 300 or not data.get("access_token") or not data.get("refresh_token"):
+        logger.warning(f"Calendly token exchange failed: {resp.status_code} {str(data)[:200]}")
+        raise OAuthError(f"Calendly didn't accept the sign-in ({data.get('error', resp.status_code)}). Check the Calendly app's redirect URL, then try again.")
+    granted = set(re.split(r"[\s,]+", data.get("scope") or "")) - {""}
+    if granted and granted != {"default"}:
+        # A :write scope includes the matching :read one.
+        have = granted | {g.replace(":write", ":read") for g in granted}
+        if any(s not in have for s in PROVIDERS["calendly"]["scopes"]):
+            raise OAuthError("Some permissions were not allowed. Connect again and allow everything Calendly asks for.")
+    me = await http.get(CALENDLY_ME, headers={"Authorization": f"Bearer {data['access_token']}"})
+    user = ((me.json() if me.content else {}).get("resource") or {}) if me.status_code < 300 else {}
+    settings = {"user_uri": user.get("uri") or data.get("owner", ""), "organization_uri": user.get("current_organization") or data.get("organization", "")}
+    if not settings["user_uri"]:
+        raise OAuthError("Calendly didn't say which account signed in. Try again.")
+    tokens = {"refresh_token": data["refresh_token"], "access_token": data["access_token"], "expires_at": time.time() + int(data.get("expires_in") or 7200) - 60}
+    return tokens, settings, user.get("email", "")
+
+
+async def exchange_code(provider: str, code: str, params: dict[str, str], nonce: str = "") -> tuple[dict, dict, str]:
     """Trade the sign-in code for tokens. Returns (tokens, settings, account label)."""
     app = PROVIDERS[provider]["app"]
     client_id, client_secret = app_credentials(app)
     async with httpx.AsyncClient(timeout=20) as http:
+        if app == "calendly":
+            return await _exchange_calendly(http, code, nonce)
         if app == "zoho":
             accounts = (params.get("accounts-server") or ZOHO_ACCOUNTS).rstrip("/")
             if not ZOHO_ACCOUNTS_ALLOWED.match(accounts):
@@ -213,30 +279,61 @@ async def exchange_code(provider: str, code: str, params: dict[str, str]) -> tup
         return tokens, {}, email
 
 
+def _usable(stored: dict) -> bool:
+    return bool(stored.get("access_token")) and stored.get("expires_at", 0) > time.time()
+
+
+_refreshing: dict[str, asyncio.Lock] = {}
+
+
+def _committed_secrets(integration_id: str) -> str | None:
+    """The tokens as last committed (another call may have refreshed them meanwhile)."""
+    with Session(engine) as fresh:
+        row = fresh.get(Integration, integration_id)
+        return row.secrets if row else None
+
+
 async def access_token(db: Session, integration: Integration, *, force: bool = False) -> str:
-    """A valid access token, refreshed when needed. Raises ReconnectNeeded if the grant is gone."""
+    """A valid access token, refreshed when needed. Raises ReconnectNeeded if the grant is gone.
+    force: the current token was just rejected (401), so get another one."""
     stored = crypto.decrypt(integration.secrets)
-    if not force and stored.get("access_token") and stored.get("expires_at", 0) > time.time():
+    if not force and _usable(stored):
         return stored["access_token"]
-    refresh = stored.get("refresh_token")
-    if not refresh:
-        raise ReconnectNeeded("Not connected. Connect again.")
-    app = PROVIDERS[integration.provider]["app"]
-    client_id, client_secret = app_credentials(app)
-    url = f"{integration.settings.get('accounts_server', ZOHO_ACCOUNTS)}/oauth/v2/token" if app == "zoho" else GOOGLE_TOKEN
-    async with httpx.AsyncClient(timeout=20) as http:
-        resp = await http.post(url, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
-    data = resp.json() if resp.content else {}
-    if resp.status_code >= 500:
-        raise RuntimeError(f"{PROVIDERS[integration.provider]['name']} sign-in service error {resp.status_code}")
-    if resp.status_code >= 300 or "error" in data or not data.get("access_token"):
+    rejected = stored.get("access_token") if force else None
+    # One refresh at a time per connection: Calendly's refresh tokens work only once, and two calls
+    # refreshing together would lock the client out.
+    async with _refreshing.setdefault(integration.id, asyncio.Lock()):
+        latest = _committed_secrets(integration.id)
+        if latest and latest != integration.secrets:
+            integration.secrets = latest
+            stored = crypto.decrypt(latest)
+            if _usable(stored) and stored["access_token"] != rejected:
+                return stored["access_token"]
+        refresh = stored.get("refresh_token")
+        if not refresh:
+            raise ReconnectNeeded("Not connected. Connect again.")
+        app = PROVIDERS[integration.provider]["app"]
         name = PROVIDERS[integration.provider]["name"]
-        raise ReconnectNeeded(f"{name} access was revoked or expired. Connect again.")
-    _save_tokens(integration, {"access_token": data["access_token"], "expires_at": time.time() + int(data.get("expires_in", 3600)) - 60})
-    integration.updated_at = now()
-    db.add(integration)
-    db.commit()
-    return data["access_token"]
+        client_id, client_secret = app_credentials(app)
+        async with httpx.AsyncClient(timeout=20) as http:
+            if app == "calendly":
+                resp = await http.post(CALENDLY_TOKEN, auth=(client_id, client_secret), data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client_id})
+            else:
+                url = f"{integration.settings.get('accounts_server', ZOHO_ACCOUNTS)}/oauth/v2/token" if app == "zoho" else GOOGLE_TOKEN
+                resp = await http.post(url, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
+        data = resp.json() if resp.content else {}
+        if resp.status_code >= 500 or resp.status_code == 429:
+            raise RuntimeError(f"{name} sign-in service is busy ({resp.status_code}). Try again shortly.")
+        if resp.status_code >= 300 or "error" in data or not data.get("access_token"):
+            raise ReconnectNeeded(f"{name} access was revoked or expired. Connect again.")
+        _save_tokens(
+            integration,
+            {"access_token": data["access_token"], "refresh_token": data.get("refresh_token", ""), "expires_at": time.time() + int(data.get("expires_in") or 3600) - 60},
+        )
+        integration.updated_at = now()
+        db.add(integration)
+        db.commit()
+        return data["access_token"]
 
 
 async def revoke(integration: Integration) -> None:
@@ -246,8 +343,12 @@ async def revoke(integration: Integration) -> None:
         return
     try:
         async with httpx.AsyncClient(timeout=10) as http:
-            if PROVIDERS[integration.provider]["app"] == "zoho":
+            app = PROVIDERS[integration.provider]["app"]
+            if app == "zoho":
                 await http.post(f"{integration.settings.get('accounts_server', ZOHO_ACCOUNTS)}/oauth/v2/token/revoke", params={"token": refresh})
+            elif app == "calendly":
+                client_id, client_secret = app_credentials("calendly")
+                await http.post(CALENDLY_REVOKE, data={"client_id": client_id, "client_secret": client_secret, "token": refresh})
             else:
                 await http.post(GOOGLE_REVOKE, data={"token": refresh})
     except httpx.HTTPError as e:

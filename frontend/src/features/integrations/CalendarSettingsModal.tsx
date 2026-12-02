@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Modal } from '@/components/Modal'
-import { Field, IconChip, Section, Spinner, Toggle } from '@/components/ui'
+import { Field, IconChip, Section, Spinner } from '@/components/ui'
 import { api, type CalendarOptions, type Client, type Integration } from '@/lib/api'
 import { DAY_NAMES } from '@/lib/leads'
+import { BookingAgents } from './BookingAgents'
 
 type Settings = {
   calendar_id: string
@@ -16,7 +17,21 @@ type Settings = {
 }
 
 /** Google Calendar: where bookings go, when people can book, and which agents may book. */
-export function CalendarSettingsModal({ integration, client, onClose, onSaved, onDisconnect }: { integration: Integration; client: Client; onClose: () => void; onSaved: () => void; onDisconnect: () => void }) {
+export function CalendarSettingsModal({
+  integration,
+  client,
+  calendlyToo,
+  onClose,
+  onSaved,
+  onDisconnect,
+}: {
+  integration: Integration
+  client: Client
+  calendlyToo: boolean
+  onClose: () => void
+  onSaved: () => void
+  onDisconnect: () => void
+}) {
   const s = integration.settings as Partial<Settings>
   const [value, setValue] = useState<Settings>({
     calendar_id: s.calendar_id ?? 'primary',
@@ -32,7 +47,6 @@ export function CalendarSettingsModal({ integration, client, onClose, onSaved, o
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setValue((x) => ({ ...x, [k]: v }))
-  const allAgents = value.agent_ids.length === 0
 
   useEffect(() => {
     api
@@ -73,7 +87,7 @@ export function CalendarSettingsModal({ integration, client, onClose, onSaved, o
             <button className="btn btn-ghost" onClick={onClose}>
               Cancel
             </button>
-            <button className="btn btn-primary" onClick={save} disabled={saving || value.days.length === 0 || (!allAgents && value.agent_ids.length === 0)}>
+            <button className="btn btn-primary" onClick={save} disabled={saving || value.days.length === 0}>
               {saving ? <Spinner /> : null} Save
             </button>
           </span>
@@ -134,20 +148,12 @@ export function CalendarSettingsModal({ integration, client, onClose, onSaved, o
           <input value={value.event_title} onChange={(e) => set('event_title', e.target.value)} />
         </Field>
       </Section>
-      <Section icon="bot" title="Agents that can book" single>
-        <Toggle checked={allAgents} onChange={(v) => set('agent_ids', v ? [] : client.agents.map((a) => a.id))} label="All agents" hint="Including agents you add later." />
-        {!allAgents && (
-          <div className="chips">
-            {client.agents.map((a) => (
-              <label key={a.id} className={`chip-toggle${value.agent_ids.includes(a.id) ? ' on' : ''}`}>
-                <input type="checkbox" checked={value.agent_ids.includes(a.id)} onChange={(e) => set('agent_ids', e.target.checked ? [...value.agent_ids, a.id] : value.agent_ids.filter((x) => x !== a.id))} />
-                {a.name}
-              </label>
-            ))}
-          </div>
-        )}
-        <p className="muted small">On a call, the agent checks free times, offers two or three, and books the one the caller picks. Try it in the agent’s Chat playground.</p>
-      </Section>
+      <BookingAgents client={client} value={value.agent_ids} onChange={(ids) => set('agent_ids', ids)}>
+        <p className="muted small">
+          On a call, the agent checks free times, offers two or three, and books the one the caller picks. Try it in the agent’s Chat playground.
+          {calendlyToo && ' Calendly is connected too: agents that can book with both use Calendly.'}
+        </p>
+      </BookingAgents>
     </Modal>
   )
 }

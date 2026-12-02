@@ -346,9 +346,9 @@ export type KnowledgeList = {
   limits: { prompt_chars: number; doc_chars: number; client_chars: number }
 }
 
-export type IntegrationProvider = 'zoho_crm' | 'google_sheets' | 'google_calendar'
+export type IntegrationProvider = 'zoho_crm' | 'google_sheets' | 'google_calendar' | 'calendly'
 
-/** A client's connection to Zoho CRM, Google Sheets or Google Calendar. Tokens never reach the browser. */
+/** A client's connection to Zoho CRM, Google Sheets, Google Calendar or Calendly. Tokens never reach the browser. */
 export type Integration = {
   id: string
   client_id: string
@@ -383,6 +383,9 @@ export type SyncActivity = {
 export type ZohoOptions = { statuses: string[]; fields: { api_name: string; label: string; type: string }[] }
 export type SheetOptions = { spreadsheet_id?: string; title: string; tabs: string[]; tab: string; headers: string[] }
 export type CalendarOptions = { calendars: { id: string; name: string; primary: boolean }[] }
+/** A Calendly event type; `problem` says why agents can't book it on a call (paid, required questions…). */
+export type CalendlyEventType = { uri: string; name: string; duration: number; scheduling_url: string; location: string; problem: string }
+export type CalendlyOptions = { event_types: CalendlyEventType[] }
 
 export type KnowledgeInput = {
   kind: KnowledgeDoc['kind']

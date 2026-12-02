@@ -1,11 +1,14 @@
-"""Integrations: a client connects Zoho CRM, Google Sheets or Google Calendar (app.integrations).
+"""Integrations: a client connects Zoho CRM, Google Sheets, Google Calendar or Calendly
+(app.integrations).
 
-Connect -> the provider's sign-in -> /api/integrations/{zoho|google}/callback -> back to the
+Connect -> the provider's sign-in -> /api/integrations/{zoho|google|calendly}/callback -> back to the
 Integrations page. The callback is public (the provider sends the browser there) and trusts only
 the signed state plus the nonce cookie set by Connect.
 """
 
 import re
+from contextlib import contextmanager
+
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
@@ -16,7 +19,7 @@ from sqlmodel import Session, select
 from app.api.deps import client_or_404
 from app.core.db import Agent, Integration, Lead, SyncJob, get_session
 from app.core.security import Principal, principal
-from app.integrations import google, oauth, zoho
+from app.integrations import calendly, google, oauth, zoho
 from app.integrations.oauth import PROVIDERS, OAuthError, ReconnectNeeded
 from app.integrations.sync import sync_now
 from app.outreach.leads import OUTCOMES, display_name, now
@@ -74,7 +77,7 @@ def connect(provider: str, body: ConnectIn, request: Request, response: Response
         secure=request.url.scheme == "https",
         path="/api/integrations",
     )
-    return {"url": oauth.authorize_url(provider, oauth.make_state(body.client_id, provider, nonce))}
+    return {"url": oauth.authorize_url(provider, oauth.make_state(body.client_id, provider, nonce), nonce)}
 
 
 def _back(ok: bool, text: str) -> RedirectResponse:
@@ -89,8 +92,9 @@ def _back(ok: bool, text: str) -> RedirectResponse:
 @router.get("/api/integrations/{app}/callback")
 async def callback(app: str, request: Request, db: Session = Depends(get_session)):
     params = dict(request.query_params)
+    nonce = request.cookies.get(oauth.NONCE_COOKIE)
     try:
-        state = oauth.read_state(params.get("state", ""), request.cookies.get(oauth.NONCE_COOKIE))
+        state = oauth.read_state(params.get("state", ""), nonce)
         provider, client_id = state["p"], state["c"]
         if PROVIDERS[provider]["app"] != app:
             raise OAuthError("The sign-in came back to the wrong place. Start again.")
@@ -98,7 +102,7 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
             raise OAuthError("Access wasn't allowed, so nothing was connected." if params["error"] in ("access_denied", "access-denied") else f"The sign-in failed ({params['error']}).")
         if not params.get("code"):
             raise OAuthError("The sign-in didn't complete. Start again.")
-        tokens, settings, account = await oauth.exchange_code(provider, params["code"], params)
+        tokens, settings, account = await oauth.exchange_code(provider, params["code"], params, nonce or "")
     except OAuthError as e:
         return _back(False, str(e))
     except httpx.HTTPError as e:
@@ -107,6 +111,7 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
 
     integration = db.exec(select(Integration).where(Integration.client_id == client_id, Integration.provider == provider)).first()
     reconnect = integration is not None
+    previous_user = (integration.settings or {}).get("user_uri") if integration else None
     if integration is None:
         integration = Integration(client_id=client_id, provider=provider)
     oauth.store_connection(integration, tokens, settings, account)
@@ -122,6 +127,10 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
             integration.settings = {**google.calendar_defaults(), **integration.settings}
         elif provider == "google_sheets" and not reconnect:
             integration.settings = {"write_back": True, "call_existing": False, **integration.settings}
+        elif provider == "calendly" and (not reconnect or previous_user != integration.settings.get("user_uri")):
+            # New, or another Calendly account: pick the event type for them if there's only one.
+            bookable = [t for t in await calendly.event_types(db, integration) if not t["problem"]]
+            integration.settings = {**integration.settings, **calendly.defaults(), **(calendly.chosen(bookable[0]) if len(bookable) == 1 else {})}
         db.add(integration)
         db.commit()
     except Exception as e:
@@ -164,6 +173,12 @@ class SheetsSettings(BaseModel):
     call_existing: bool = False
 
 
+class CalendlySettings(BaseModel):
+    event_type: str = Field(max_length=300)
+    horizon_days: int = Field(default=7, ge=1, le=30)
+    agent_ids: list[str] = Field(default_factory=list)
+
+
 class CalendarSettings(BaseModel):
     calendar_id: str = Field(default="primary", max_length=300)
     duration_minutes: int = Field(default=30, ge=10, le=240)
@@ -182,8 +197,30 @@ class CalendarSettings(BaseModel):
         return v
 
 
+@contextmanager
+def _provider_errors(db: Session, integration: Integration):
+    """Turn a provider failure into a clear HTTP error (and flag a connection that needs reconnecting)."""
+    try:
+        yield
+    except ReconnectNeeded as e:
+        integration.status, integration.last_error = "error", str(e)
+        db.add(integration)
+        db.commit()
+        raise HTTPException(409, str(e)) from e
+    except (zoho.ZohoError, google.GoogleError, calendly.CalendlyError) as e:
+        raise HTTPException(422, str(e)) from e
+    except httpx.HTTPError as e:
+        logger.warning(f"{integration.provider} lookup failed: {e!r}")
+        raise HTTPException(502, f"Couldn't reach {PROVIDERS[integration.provider]['name']} right now. Try again in a minute.") from e
+
+
+def _own_agents(db: Session, integration: Integration, agent_ids: list[str]) -> list[str]:
+    mine = {a.id for a in db.exec(select(Agent).where(Agent.client_id == integration.client_id)).all()}
+    return [a for a in agent_ids if a in mine]
+
+
 @router.put("/api/integrations/{integration_id}")
-def update_settings(integration_id: str, body: dict, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+async def update_settings(integration_id: str, body: dict, who: Principal = Depends(principal), db: Session = Depends(get_session)):
     integration = _integration_or_404(db, integration_id, who)
     current = integration.settings or {}
     if integration.provider == "zoho_crm":
@@ -199,12 +236,20 @@ def update_settings(integration_id: str, body: dict, who: Principal = Depends(pr
         if sid != current.get("spreadsheet_id") or parsed.tab != current.get("tab"):
             integration.sync_cursor = ""  # another sheet: its existing rows are "existing" again
             integration.last_sync_at = None
+    elif integration.provider == "calendly":
+        parsed = CalendlySettings.model_validate(body)
+        with _provider_errors(db, integration):
+            match = next((t for t in await calendly.event_types(db, integration) if t["uri"] == parsed.event_type), None)
+        if match is None:
+            raise HTTPException(422, "Choose one of your Calendly event types.")
+        if match["problem"]:
+            raise HTTPException(422, f"“{match['name']}” can't be booked on a call: {match['problem']}")
+        new = {**calendly.chosen(match), "horizon_days": parsed.horizon_days, "agent_ids": _own_agents(db, integration, parsed.agent_ids)}
     else:
         parsed = CalendarSettings.model_validate(body)
         if parsed.day_start >= parsed.day_end:
             raise HTTPException(422, "Booking hours must end after they start.")
-        mine = {a.id for a in db.exec(select(Agent).where(Agent.client_id == integration.client_id)).all()}
-        new = {**parsed.model_dump(), "agent_ids": [a for a in parsed.agent_ids if a in mine], "days": sorted({d for d in parsed.days if 0 <= d <= 6})}
+        new = {**parsed.model_dump(), "agent_ids": _own_agents(db, integration, parsed.agent_ids), "days": sorted({d for d in parsed.days if 0 <= d <= 6})}
     integration.settings = {**current, **new}
     integration.updated_at = now()
     db.add(integration)
@@ -215,34 +260,27 @@ def update_settings(integration_id: str, body: dict, who: Principal = Depends(pr
 
 @router.get("/api/integrations/{integration_id}/options")
 async def options(integration_id: str, spreadsheet: str = "", tab: str = "", who: Principal = Depends(principal), db: Session = Depends(get_session)):
-    """What the settings screen offers: Zoho statuses and fields; a sheet's tabs and headers; calendars."""
+    """What the settings screen offers: Zoho statuses and fields; a sheet's tabs and headers; calendars;
+    Calendly event types."""
     integration = _integration_or_404(db, integration_id, who)
-    try:
+    with _provider_errors(db, integration):
         if integration.provider == "zoho_crm":
             return await zoho.lead_options(db, integration)
         if integration.provider == "google_calendar":
             return {"calendars": await google.calendars(db, integration)}
+        if integration.provider == "calendly":
+            return {"event_types": await calendly.event_types(db, integration)}
         sid = google.spreadsheet_id(spreadsheet) if spreadsheet else integration.settings.get("spreadsheet_id")
         if not sid:
             return {"title": "", "tabs": [], "tab": "", "headers": []}
         return {"spreadsheet_id": sid, **await google.sheet_info(db, integration, sid, tab or integration.settings.get("tab", ""))}
-    except ReconnectNeeded as e:
-        integration.status, integration.last_error = "error", str(e)
-        db.add(integration)
-        db.commit()
-        raise HTTPException(409, str(e)) from e
-    except (zoho.ZohoError, google.GoogleError) as e:
-        raise HTTPException(422, str(e)) from e
-    except httpx.HTTPError as e:
-        logger.warning(f"{integration.provider} options lookup failed: {e!r}")
-        raise HTTPException(502, f"Couldn't reach {PROVIDERS[integration.provider]['name']} right now. Try again in a minute.") from e
 
 
 @router.post("/api/integrations/{integration_id}/sync")
 async def sync(integration_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
     integration = _integration_or_404(db, integration_id, who)
-    if integration.provider == "google_calendar":
-        raise HTTPException(400, "The calendar doesn't import anything.")
+    if integration.provider in ("google_calendar", "calendly"):
+        raise HTTPException(400, "Calendars don't import anything.")
     try:
         result = await sync_now(db, integration)
     except ReconnectNeeded as e:
