@@ -80,11 +80,19 @@ Every call also gets:
 
 URLs that clients enter (tool URLs, knowledge-base pages) must be public: requests to this server, localhost or private networks are refused (`app/core/netguard.py`; set `ALLOW_PRIVATE_TOOL_URLS=true` only for local development).
 
-### Integrations: Zoho CRM, Google Sheets, Google Calendar, Calendly (client portal)
+### Integrations: Zoho CRM, HubSpot, Google Sheets, Google Calendar, Calendly (client portal)
 
-Clients connect their own accounts on **Integrations** (sidebar → Connect). N3X registers one OAuth app per provider; set its keys in `.env` (`ZOHO_CLIENT_ID/SECRET`, `GOOGLE_CLIENT_ID/SECRET`, `CALENDLY_CLIENT_ID/SECRET`, `OAUTH_REDIRECT_BASE`, see `.env.example`) and register the redirect URLs listed there. A provider without keys shows "Not set up on this server yet".
+Clients connect their own accounts on **Integrations** (sidebar → Connect). N3X registers one OAuth app per provider; set its keys in `.env` (`ZOHO_CLIENT_ID/SECRET`, `HUBSPOT_CLIENT_ID/SECRET`, `GOOGLE_CLIENT_ID/SECRET`, `CALENDLY_CLIENT_ID/SECRET`, `OAUTH_REDIRECT_BASE`, see `.env.example`) and register the redirect URLs listed there. A provider without keys shows "Not set up on this server yet".
 
 - **Zoho CRM**: leads are imported every `SYNC_INTERVAL_SECS` (and on "Sync now"). On the first import, leads already in Zoho arrive as "Already in CRM" and are never called automatically; leads created in Zoho afterwards with a "new" status (default: none / Not Contacted) arrive as **new**. After each call, the Lead Status is updated from the outcome, the AI summary is added as a Note, and captured details go to the Zoho fields the client mapped.
+- **HubSpot**: contacts come in from either **all contacts** (new ones whose Lead status is one the client ticks, default none / New) or **one HubSpot list**, which then works as the call queue (contacts added to it are new). Existing contacts and list members arrive as "Already in CRM" unless the client chooses to call recent ones. Company, job title, city, state, country, website, Lead status and any extra HubSpot fields the client picks become `{{variables}}`. After each call (each step once, even when retried):
+  - the call is logged on the contact's timeline (outcome, AI summary, duration, numbers);
+  - the Lead status is set from the outcome, and captured details go to the contact fields the client mapped;
+  - VoicePilot's own contact properties (last outcome, summary, last called, attempts, call-back time, appointment) are kept up to date in a "VoicePilot" property group, for HubSpot filters, lists and reports;
+  - a follow-up task for the contact owner (default: interested and call-back), and optionally a deal in a chosen pipeline and stage for interested contacts with no deal yet;
+  - inbound callers and leads added in VoicePilot are matched to a contact by phone or email, or added as a contact after an answered call (client can turn this off).
+
+  Imports run every `SYNC_INTERVAL_SECS` and on "Sync now". Each lead links to its HubSpot record. (`/api/integrations/hubspot/webhook` accepts signed HubSpot webhooks and imports about 30 s later, but HubSpot's new developer platform only allows webhook components on private static-auth apps, not on an OAuth app for many clients.)
 - **Google Sheets**: one tab of a spreadsheet is the lead list (phone column required; other columns become `{{variables}}`). Rows already there are "existing" unless the client chooses to call them; rows added later are new. After each call, "Call status", "Call summary" and "Last called" columns are filled in.
 - **Google Calendar**: agents get `check_availability` and `book_appointment` tools on calls (and in the chat test), within the client's booking hours (India time). Bookings are created in the chosen calendar with the caller's name and phone.
 - **Calendly**: the same two tools, against one Calendly event type the client picks. Free times, buffers and limits come from Calendly; the booking is made through Calendly's Scheduling API, which emails the caller the invite, so the agent uses the lead's email or asks for it. The meeting location is taken from the event type ("you call them" uses the caller's number). Event types that take payment or have required questions the agent can't answer can't be chosen. If an agent may book with both calendars, it uses Calendly.
@@ -93,6 +101,8 @@ Clients connect their own accounts on **Integrations** (sidebar → Connect). N3
 Write-backs are queued in the database (`SyncJob`) and retried; each integration's **Activity** shows them. Tokens are encrypted like phone credentials and never sent to the browser. Disconnecting revokes access; imported leads stay.
 
 Google caveat: while the OAuth consent screen is in **Testing**, only listed test users can connect and Google expires their access after 7 days (the card then shows "Connect again"). Sheets and Calendar scopes are "sensitive": publishing the app for everyone needs Google's verification.
+
+HubSpot caveats: the app needs `"distribution": "marketplace"` (a private app installs in at most 10 accounts; a marketplace app in 25 until HubSpot lists it, after you "Begin publishing" and sign the Acceptable Use Policy). Its Auth settings must have exactly the scopes listed in `.env.example` as required; HubSpot refuses the sign-in when the app requires a scope VoicePilot doesn't ask for. Calls use HubSpot's dated API (`HUBSPOT_API_VERSION`, default `2026-03`).
 
 Calendly caveats: the app must have the scopes `users:read`, `event_types:read` and `scheduled_events:write` ticked in Calendly's developer portal. Calendly recommends a separate **Production** app for real customers (a Sandbox app is for development). Calendly limits API bookings per Calendly user: 5 a day on the Free plan, 100 a day on paid plans.
 

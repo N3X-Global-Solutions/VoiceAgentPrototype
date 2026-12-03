@@ -24,9 +24,22 @@ export const SOURCE: Record<LeadSource, string> = {
   manual: 'Added by hand',
   csv: 'CSV import',
   inbound: 'Inbound call',
-  crm: 'Zoho CRM',
+  crm: 'CRM',
   sheets: 'Google Sheets',
   webhook: 'Webhook',
+}
+
+/** Where the lead came from, naming its CRM (Zoho or HubSpot) when it's from one. */
+export function sourceLabel(lead: { source: LeadSource; external_id: string }) {
+  if (lead.external_id.startsWith('hubspot:')) return lead.source === 'crm' ? 'HubSpot' : `${SOURCE[lead.source] ?? lead.source} · in HubSpot`
+  if (lead.external_id.startsWith('zoho:')) return 'Zoho CRM'
+  return SOURCE[lead.source] ?? lead.source
+}
+
+/** The lead's record in its CRM, when we can link to it. */
+export function crmLink(lead: { external_id: string }): { label: string; url: string } | null {
+  const m = /^hubspot:(\d+):(\d+)$/.exec(lead.external_id)
+  return m ? { label: 'Open in HubSpot', url: `https://app.hubspot.com/contacts/${m[1]}/record/0-1/${m[2]}` } : null
 }
 
 export const CAMPAIGN_STATUS: Record<CampaignStatus, { label: string; tone: Tone }> = {

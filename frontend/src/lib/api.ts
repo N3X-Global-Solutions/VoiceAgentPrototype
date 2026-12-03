@@ -346,9 +346,9 @@ export type KnowledgeList = {
   limits: { prompt_chars: number; doc_chars: number; client_chars: number }
 }
 
-export type IntegrationProvider = 'zoho_crm' | 'google_sheets' | 'google_calendar' | 'calendly'
+export type IntegrationProvider = 'zoho_crm' | 'hubspot' | 'google_sheets' | 'google_calendar' | 'calendly'
 
-/** A client's connection to Zoho CRM, Google Sheets, Google Calendar or Calendly. Tokens never reach the browser. */
+/** A client's connection to Zoho CRM, HubSpot, Google Sheets, Google Calendar or Calendly. Tokens never reach the browser. */
 export type Integration = {
   id: string
   client_id: string
@@ -381,6 +381,16 @@ export type SyncActivity = {
 }
 
 export type ZohoOptions = { statuses: string[]; fields: { api_name: string; label: string; type: string }[] }
+/** What the HubSpot settings screen offers. `problems`: lookups HubSpot refused (lists or pipelines). */
+export type HubSpotOptions = {
+  statuses: { value: string; label: string }[]
+  fields: { name: string; label: string; type: string }[]
+  properties: { name: string; label: string }[]
+  lists: { id: string; name: string; type: string; size: number | null }[]
+  pipelines: { id: string; label: string; stages: { id: string; label: string }[] }[]
+  problems: string[]
+  hub_id: string
+}
 export type SheetOptions = { spreadsheet_id?: string; title: string; tabs: string[]; tab: string; headers: string[] }
 export type CalendarOptions = { calendars: { id: string; name: string; primary: boolean }[] }
 /** A Calendly event type; `problem` says why agents can't book it on a call (paid, required questions…). */

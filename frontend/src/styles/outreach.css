@@ -44,6 +44,35 @@
   box-shadow: 0 0 0 3px var(--ring);
 }
 
+/* A removable chip's x, and a select that sits in a row of chips */
+.chip-x {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-right: -6px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.chip-x:hover {
+  background: var(--brand);
+  color: #fff;
+}
+
+.chips .chip-select {
+  width: auto;
+  height: 30px;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-radius: 999px;
+  font-size: 12.5px;
+}
+
 .drop-zone {
   display: flex;
   flex-direction: column;

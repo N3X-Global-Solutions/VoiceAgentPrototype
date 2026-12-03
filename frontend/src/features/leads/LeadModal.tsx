@@ -7,7 +7,7 @@ import { CallTable } from '@/features/calls/CallTable'
 import { agentIndex } from '@/features/calls/useCalls'
 import { api, type CallSession, type Client, type Lead } from '@/lib/api'
 import { formatDate, timeAgo } from '@/lib/format'
-import { LEAD_STATUS, OUTCOME, SOURCE, leadName } from '@/lib/leads'
+import { LEAD_STATUS, OUTCOME, crmLink, leadName, sourceLabel } from '@/lib/leads'
 
 type Detail = Lead & { calls: CallSession[] }
 
@@ -86,15 +86,21 @@ export function LeadModal({
   const dirty = ['phone', 'first_name', 'last_name', 'email', 'notes', 'do_not_call'].some((k) => form[k as keyof Lead] !== lead[k as keyof Lead]) || JSON.stringify(form.fields) !== JSON.stringify(lead.fields)
   const busyLead = lead.status === 'queued' || lead.status === 'calling'
   const fieldEntries = Object.entries(form.fields)
+  const link = crmLink(lead)
 
   return (
     <Modal
       title={name || lead.phone}
-      subtitle={`${name ? `${lead.phone} · ` : ''}${SOURCE[lead.source] ?? lead.source} · added ${formatDate(lead.created_at)}`}
+      subtitle={`${name ? `${lead.phone} · ` : ''}${sourceLabel(lead)} · added ${formatDate(lead.created_at)}`}
       leading={<Avatar name={name || lead.phone.slice(-4)} seed={lead.id} />}
       onClose={onClose}
       actions={
         <span className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+          {link && (
+            <a className="btn btn-ghost btn-sm" href={link.url} target="_blank" rel="noreferrer">
+              <Icon name="arrowUpRight" size={14} /> {link.label}
+            </a>
+          )}
           <Badge tone={st.tone} dot title={st.hint}>
             {st.label}
           </Badge>
