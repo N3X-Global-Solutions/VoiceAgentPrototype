@@ -1,5 +1,6 @@
 """OAuth for integrations: N3X registers one app per provider (Zoho API Console, Google Cloud
-Console, Calendly developer portal); each client signs in to its own account and approves. Refresh
+Console, Calendly developer portal, HubSpot developer account); each client signs in to its own
+account and approves. Refresh
 tokens are stored encrypted on the Integration and access tokens are refreshed when they expire.
 Calendly's refresh tokens are single-use (each refresh returns a new one), so refreshes are
 serialised per connection.
@@ -64,6 +65,22 @@ PROVIDERS: dict[str, dict] = {
         # The Calendly app must have these scopes ticked in the developer portal.
         "scopes": ["users:read", "event_types:read", "scheduled_events:write"],
     },
+    "hubspot": {
+        "name": "HubSpot",
+        "app": "hubspot",
+        # The HubSpot app's Auth settings must have exactly these scopes ticked as required: HubSpot
+        # refuses the sign-in when the app requires a scope this list doesn't ask for.
+        "scopes": [
+            "oauth",
+            "crm.objects.contacts.read",
+            "crm.objects.contacts.write",
+            "crm.schemas.contacts.read",
+            "crm.schemas.contacts.write",
+            "crm.lists.read",
+            "crm.objects.deals.read",
+            "crm.objects.deals.write",
+        ],
+    },
 }
 
 NONCE_COOKIE = "vas_oauth"
@@ -85,6 +102,10 @@ CALENDLY_TOKEN = "https://auth.calendly.com/oauth/token"
 CALENDLY_REVOKE = "https://auth.calendly.com/oauth/revoke"
 CALENDLY_ME = "https://api.calendly.com/users/me"
 
+HUBSPOT_AUTH = "https://app.hubspot.com/oauth/authorize"
+HUBSPOT_OAUTH = f"https://api.hubapi.com/oauth/{config.HUBSPOT_API_VERSION}"
+HUBSPOT_TOKEN = f"{HUBSPOT_OAUTH}/token"
+
 
 class OAuthError(Exception):
     """Connecting failed; the message is shown to the client."""
@@ -99,6 +120,8 @@ def app_credentials(app: str) -> tuple[str, str]:
         return config.ZOHO_CLIENT_ID, config.ZOHO_CLIENT_SECRET
     if app == "calendly":
         return config.CALENDLY_CLIENT_ID, config.CALENDLY_CLIENT_SECRET
+    if app == "hubspot":
+        return config.HUBSPOT_CLIENT_ID, config.HUBSPOT_CLIENT_SECRET
     return config.GOOGLE_CLIENT_ID, config.GOOGLE_CLIENT_SECRET
 
 
@@ -175,6 +198,9 @@ def authorize_url(provider: str, state: str, nonce: str) -> str:
             "code_challenge": pkce_challenge(pkce_verifier(nonce)),
         }
         return f"{CALENDLY_AUTH}?{urlencode(params)}"
+    if info["app"] == "hubspot":
+        params = {"client_id": client_id, "redirect_uri": redirect_uri("hubspot"), "scope": " ".join(info["scopes"]), "state": state}
+        return f"{HUBSPOT_AUTH}?{urlencode(params)}"
     if info["app"] == "zoho":
         params = {
             "scope": ",".join(info["scopes"]),
@@ -233,6 +259,35 @@ async def _exchange_calendly(http: httpx.AsyncClient, code: str, nonce: str) -> 
     return tokens, settings, user.get("email", "")
 
 
+async def _exchange_hubspot(http: httpx.AsyncClient, code: str) -> tuple[dict, dict, str]:
+    client_id, client_secret = app_credentials("hubspot")
+    resp = await http.post(
+        HUBSPOT_TOKEN,
+        data={"grant_type": "authorization_code", "client_id": client_id, "client_secret": client_secret, "redirect_uri": redirect_uri("hubspot"), "code": code},
+    )
+    data = resp.json() if resp.content else {}
+    if resp.status_code >= 300 or not data.get("access_token") or not data.get("refresh_token"):
+        logger.warning(f"HubSpot token exchange failed: {resp.status_code} {str(data)[:200]}")
+        reason = data.get("error") or data.get("status") or resp.status_code
+        raise OAuthError(f"HubSpot didn't accept the sign-in ({reason}). Check the HubSpot app's redirect URL and scopes, then try again.")
+    # Which HubSpot account (hub) and user signed in. The token response has the hub id; the
+    # introspection adds the account's domain and the user's email.
+    info: dict = {}
+    look = await http.post(
+        f"{HUBSPOT_TOKEN}/introspect",
+        data={"client_id": client_id, "client_secret": client_secret, "token": data["access_token"], "token_type_hint": "access_token"},
+    )
+    if look.status_code < 300 and look.content:
+        info = look.json()
+    hub_id = str(data.get("hub_id") or info.get("hub_id") or "")
+    if not hub_id:
+        raise OAuthError("HubSpot didn't say which account signed in. Try again.")
+    scopes = data.get("scopes") or info.get("scopes") or []
+    settings = {"hub_id": hub_id, "hub_domain": info.get("hub_domain", ""), "user": info.get("user", ""), "scopes": scopes if isinstance(scopes, list) else str(scopes).split()}
+    tokens = {"refresh_token": data["refresh_token"], "access_token": data["access_token"], "expires_at": time.time() + int(data.get("expires_in") or 1800) - 60}
+    return tokens, settings, info.get("hub_domain") or f"HubSpot account {hub_id}"
+
+
 async def exchange_code(provider: str, code: str, params: dict[str, str], nonce: str = "") -> tuple[dict, dict, str]:
     """Trade the sign-in code for tokens. Returns (tokens, settings, account label)."""
     app = PROVIDERS[provider]["app"]
@@ -240,6 +295,8 @@ async def exchange_code(provider: str, code: str, params: dict[str, str], nonce:
     async with httpx.AsyncClient(timeout=20) as http:
         if app == "calendly":
             return await _exchange_calendly(http, code, nonce)
+        if app == "hubspot":
+            return await _exchange_hubspot(http, code)
         if app == "zoho":
             accounts = (params.get("accounts-server") or ZOHO_ACCOUNTS).rstrip("/")
             if not ZOHO_ACCOUNTS_ALLOWED.match(accounts):
@@ -318,6 +375,8 @@ async def access_token(db: Session, integration: Integration, *, force: bool = F
         async with httpx.AsyncClient(timeout=20) as http:
             if app == "calendly":
                 resp = await http.post(CALENDLY_TOKEN, auth=(client_id, client_secret), data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client_id})
+            elif app == "hubspot":
+                resp = await http.post(HUBSPOT_TOKEN, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
             else:
                 url = f"{integration.settings.get('accounts_server', ZOHO_ACCOUNTS)}/oauth/v2/token" if app == "zoho" else GOOGLE_TOKEN
                 resp = await http.post(url, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
@@ -349,6 +408,9 @@ async def revoke(integration: Integration) -> None:
             elif app == "calendly":
                 client_id, client_secret = app_credentials("calendly")
                 await http.post(CALENDLY_REVOKE, data={"client_id": client_id, "client_secret": client_secret, "token": refresh})
+            elif app == "hubspot":
+                client_id, client_secret = app_credentials("hubspot")
+                await http.post(f"{HUBSPOT_TOKEN}/revoke", data={"client_id": client_id, "client_secret": client_secret, "token": refresh, "token_type_hint": "refresh_token"})
             else:
                 await http.post(GOOGLE_REVOKE, data={"token": refresh})
     except httpx.HTTPError as e:

@@ -1,6 +1,7 @@
 """The integrations background job (started in app.main), every TICK_SECS:
-- imports from each connected Zoho CRM and Google Sheet every SYNC_INTERVAL_SECS;
-- runs due write-back jobs (call results to Zoho / the sheet), retrying failures a few times.
+- imports from each connected Zoho CRM, HubSpot and Google Sheet every SYNC_INTERVAL_SECS (and
+  HubSpot about 30 s after one of its webhooks says something changed);
+- runs due write-back jobs (call results to Zoho / HubSpot / the sheet), retrying failures a few times.
 
 enqueue_write_back() is called when a call's analysis is ready, and when a campaign gives up on a
 lead. Jobs live in the database (SyncJob), so they survive restarts and provider outages.
@@ -14,23 +15,40 @@ from sqlmodel import Session, select
 
 from app.core import config
 from app.core.db import CallSession, Integration, Lead, SyncJob, engine
-from app.integrations import google, zoho
+from app.integrations import google, hubspot, zoho
 from app.integrations.oauth import ReconnectNeeded
 from app.outreach.leads import aware, now
 
 TICK_SECS = 20
 RETRY_DELAYS = (60, 300, 1800)  # then the job is marked failed
-IMPORTERS = {"zoho_crm": zoho.import_leads, "google_sheets": google.import_rows}
+IMPORTERS = {"zoho_crm": zoho.import_leads, "hubspot": hubspot.import_contacts, "google_sheets": google.import_rows}
+
+
+def _destination(lead: Lead) -> str:
+    """Where the lead's call results go: its CRM or sheet, or "" (maybe HubSpot, see below)."""
+    if lead.external_id.startswith("zoho:"):
+        return "zoho_crm"
+    if lead.external_id.startswith("hubspot:"):
+        return "hubspot"
+    if lead.source == "sheets":
+        return "google_sheets"
+    return ""
 
 
 def enqueue_write_back(db: Session, lead: Lead, call_id: str, kind: str) -> None:
-    """Queue the call result for the lead's CRM or sheet (if the client has one connected).
-    The caller commits."""
-    provider = "zoho_crm" if lead.external_id.startswith("zoho:") else "google_sheets" if lead.source == "sheets" else ""
+    """Queue the call result for the lead's CRM or sheet (if the client has one connected). Leads
+    from nowhere else (inbound callers, leads added here) go to HubSpot if the client lets it add
+    them. The caller commits."""
+    provider = _destination(lead)
+    other = not provider and not lead.external_id and lead.source not in ("crm", "sheets")
+    if other and kind != "call_result":
+        return  # never answered and not in HubSpot: nothing worth adding a contact for
+    if other:
+        provider = "hubspot"
     if not provider:
         return
     integration = db.exec(select(Integration).where(Integration.client_id == lead.client_id, Integration.provider == provider)).first()
-    if integration is None:
+    if integration is None or (other and not (integration.settings or {}).get("add_other_leads", True)):
         return
     db.add(SyncJob(client_id=lead.client_id, integration_id=integration.id, lead_id=lead.id, call_id=call_id, kind=kind))
 
@@ -80,11 +98,16 @@ async def run_job(db: Session, job: SyncJob) -> None:
     call = db.get(CallSession, job.call_id) if job.call_id else None
     job.attempts += 1
     job.updated_at = now()
+    progress = dict(job.progress or {})
     try:
         if integration is None or lead is None:
             raise LookupError("The connection or the lead was removed.")
-        writer = zoho.write_back if integration.provider == "zoho_crm" else google.write_back_row
-        job.message = (await writer(db, integration, lead, call, job.kind))[:500]
+        if integration.provider == "hubspot":
+            message = await hubspot.write_back(db, integration, lead, call, job.kind, progress)
+        else:
+            writer = zoho.write_back if integration.provider == "zoho_crm" else google.write_back_row
+            message = await writer(db, integration, lead, call, job.kind)
+        job.message = message[:500]
         job.status = "done"
     except (ReconnectNeeded, LookupError) as e:
         job.status, job.message = "failed", str(e)[:500]
@@ -97,6 +120,7 @@ async def run_job(db: Session, job: SyncJob) -> None:
         else:
             job.next_at = now() + timedelta(seconds=RETRY_DELAYS[job.attempts - 1])
         logger.warning(f"Write-back {job.id} attempt {job.attempts} failed: {e}")
+    job.progress = progress  # steps that succeeded aren't repeated on a retry
     db.add(job)
     db.commit()
 
@@ -106,7 +130,7 @@ async def tick() -> None:
     with Session(engine) as db:
         for integration in db.exec(select(Integration).where(Integration.status == "connected", Integration.provider.in_(tuple(IMPORTERS)))).all():
             last = aware(integration.last_sync_at)
-            if last is None or (stamp - last).total_seconds() >= config.SYNC_INTERVAL_SECS:
+            if last is None or (stamp - last).total_seconds() >= config.SYNC_INTERVAL_SECS or hubspot.sync_due(integration, stamp):
                 try:
                     await sync_now(db, integration)
                 except Exception as e:

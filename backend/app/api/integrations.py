@@ -1,13 +1,18 @@
-"""Integrations: a client connects Zoho CRM, Google Sheets, Google Calendar or Calendly
+"""Integrations: a client connects Zoho CRM, HubSpot, Google Sheets, Google Calendar or Calendly
 (app.integrations).
 
-Connect -> the provider's sign-in -> /api/integrations/{zoho|google|calendly}/callback -> back to the
-Integrations page. The callback is public (the provider sends the browser there) and trusts only
-the signed state plus the nonce cookie set by Connect.
+Connect -> the provider's sign-in -> /api/integrations/{zoho|hubspot|google|calendly}/callback -> back
+to the Integrations page. The callback is public (the provider sends the browser there) and trusts
+only the signed state plus the nonce cookie set by Connect.
+
+HubSpot also calls /api/integrations/hubspot/webhook when contacts change (if the HubSpot app has
+webhook subscriptions); it is public too and trusts only HubSpot's request signature.
 """
 
+import json
 import re
 from contextlib import contextmanager
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -19,7 +24,7 @@ from sqlmodel import Session, select
 from app.api.deps import client_or_404
 from app.core.db import Agent, Integration, Lead, SyncJob, get_session
 from app.core.security import Principal, principal
-from app.integrations import calendly, google, oauth, zoho
+from app.integrations import calendly, google, hubspot, oauth, zoho
 from app.integrations.oauth import PROVIDERS, OAuthError, ReconnectNeeded
 from app.integrations.sync import sync_now
 from app.outreach.leads import OUTCOMES, display_name, now
@@ -112,8 +117,14 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
     integration = db.exec(select(Integration).where(Integration.client_id == client_id, Integration.provider == provider)).first()
     reconnect = integration is not None
     previous_user = (integration.settings or {}).get("user_uri") if integration else None
+    previous_hub = (integration.settings or {}).get("hub_id") if integration else None
     if integration is None:
         integration = Integration(client_id=client_id, provider=provider)
+    elif provider == "hubspot" and previous_hub != settings.get("hub_id"):
+        # Another HubSpot account: start afresh (its contacts and lists are different).
+        reconnect = False
+        integration.settings, integration.sync_cursor, integration.last_sync_at, integration.last_sync_result = {}, "", None, {}
+        integration.created_at = now()
     oauth.store_connection(integration, tokens, settings, account)
     db.add(integration)
     db.commit()
@@ -123,6 +134,12 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
             integration.account = await zoho.org_name(db, integration)
             if not reconnect:
                 integration.settings = {**integration.settings, **zoho.default_settings((await zoho.lead_options(db, integration))["statuses"])}
+        elif provider == "hubspot" and not reconnect:
+            statuses = [s["value"] for s in hubspot.lead_statuses(await hubspot.contact_properties(db, integration))]
+            integration.settings = {**integration.settings, **hubspot.default_settings(statuses)}
+            db.add(integration)
+            db.commit()
+            await hubspot.ensure_properties(db, integration)
         elif provider == "google_calendar" and not reconnect:
             integration.settings = {**google.calendar_defaults(), **integration.settings}
         elif provider == "google_sheets" and not reconnect:
@@ -163,6 +180,33 @@ class ZohoSettings(BaseModel):
     @classmethod
     def _outcomes(cls, v: dict[str, str]) -> dict[str, str]:
         return {k: s for k, s in v.items() if k in (*OUTCOMES, "unreachable") and s}
+
+
+class HubSpotSettings(BaseModel):
+    source: Literal["all", "list"] = "all"
+    list_id: str = Field(default="", max_length=40)
+    new_statuses: list[str] = Field(default_factory=list, max_length=50)
+    recent_days: int = Field(default=0, ge=0, le=30)
+    extra_properties: list[str] = Field(default_factory=list, max_length=hubspot.MAX_EXTRA_PROPERTIES)
+    status_map: dict[str, str] = Field(default_factory=dict)
+    field_map: dict[str, str] = Field(default_factory=dict)
+    log_calls: bool = True
+    voicepilot_fields: bool = True
+    task_outcomes: list[str] = Field(default_factory=list)
+    create_deal: bool = False
+    pipeline: str = Field(default="", max_length=60)
+    deal_stage: str = Field(default="", max_length=60)
+    add_other_leads: bool = True
+
+    @field_validator("status_map")
+    @classmethod
+    def _outcomes(cls, v: dict[str, str]) -> dict[str, str]:
+        return {k: s for k, s in v.items() if k in (*OUTCOMES, "unreachable") and s}
+
+    @field_validator("task_outcomes")
+    @classmethod
+    def _task_outcomes(cls, v: list[str]) -> list[str]:
+        return [k for k in OUTCOMES if k in v]
 
 
 class SheetsSettings(BaseModel):
@@ -207,7 +251,7 @@ def _provider_errors(db: Session, integration: Integration):
         db.add(integration)
         db.commit()
         raise HTTPException(409, str(e)) from e
-    except (zoho.ZohoError, google.GoogleError, calendly.CalendlyError) as e:
+    except (zoho.ZohoError, google.GoogleError, calendly.CalendlyError, hubspot.HubSpotError) as e:
         raise HTTPException(422, str(e)) from e
     except httpx.HTTPError as e:
         logger.warning(f"{integration.provider} lookup failed: {e!r}")
@@ -225,6 +269,8 @@ async def update_settings(integration_id: str, body: dict, who: Principal = Depe
     current = integration.settings or {}
     if integration.provider == "zoho_crm":
         new = ZohoSettings.model_validate(body).model_dump()
+    elif integration.provider == "hubspot":
+        new = await _hubspot_settings(db, integration, HubSpotSettings.model_validate(body))
     elif integration.provider == "google_sheets":
         parsed = SheetsSettings.model_validate(body)
         sid = google.spreadsheet_id(parsed.spreadsheet)
@@ -258,6 +304,64 @@ async def update_settings(integration_id: str, body: dict, who: Principal = Depe
     return integration_out(integration)
 
 
+async def _hubspot_settings(db: Session, integration: Integration, parsed: HubSpotSettings) -> dict:
+    """Check the HubSpot settings against the account (list, properties, pipeline) and work out what
+    else changes: choosing another list (or all contacts) starts the import afresh."""
+    current = integration.settings or {}
+    with _provider_errors(db, integration):
+        props = {p["name"]: p for p in await hubspot.contact_properties(db, integration)}
+        statuses = {st["value"] for st in hubspot.lead_statuses(list(props.values()))}
+        new = parsed.model_dump()
+        new["status_map"] = {k: v for k, v in parsed.status_map.items() if v in statuses}
+        new["new_statuses"] = [st for st in parsed.new_statuses if st == "" or st in statuses]
+        new["field_map"] = {k: v for k, v in parsed.field_map.items() if v in props}
+        new["field_types"] = {v: props[v].get("type", "") for v in new["field_map"].values()}
+        new["extra_properties"] = [p for p in parsed.extra_properties if p in props]
+        if parsed.source == "list":
+            if not parsed.list_id:
+                raise HTTPException(422, "Choose the HubSpot list whose contacts get called.")
+            match = next((x for x in await hubspot.contact_lists(db, integration) if x["id"] == parsed.list_id), None)
+            if match is None:
+                raise HTTPException(422, "That HubSpot list wasn't found. Choose another one.")
+            new["list_name"] = match["name"]
+            new["list_chosen_at"] = current.get("list_chosen_at", "") if current.get("list_id") == parsed.list_id and current.get("source") == "list" else now().isoformat()
+        else:
+            new["list_id"], new["list_name"], new["list_chosen_at"] = "", "", ""
+        if parsed.create_deal:
+            pipeline = next((x for x in await hubspot.deal_pipelines(db, integration) if x["id"] == parsed.pipeline), None)
+            if pipeline is None or not any(st["id"] == parsed.deal_stage for st in pipeline["stages"]):
+                raise HTTPException(422, "Choose the deal pipeline and stage for new deals.")
+        if parsed.voicepilot_fields and not current.get("props_ready"):
+            await hubspot.ensure_properties(db, integration)
+    if (parsed.source, new["list_id"]) != (current.get("source", "all"), current.get("list_id", "")):
+        integration.sync_cursor = ""  # another source: read it from the start
+        integration.last_sync_at = None
+    elif new["extra_properties"] != current.get("extra_properties", []):
+        integration.sync_cursor = ""  # fetch the newly chosen fields for every contact
+    return new
+
+
+@router.post("/api/integrations/hubspot/webhook", status_code=204)
+async def hubspot_webhook(request: Request, db: Session = Depends(get_session)):
+    """HubSpot says contacts changed (webhook subscriptions on N3X's HubSpot app). Signed with the
+    app's client secret; the affected accounts import within about 30 seconds."""
+    body = await request.body()
+    uri = hubspot.webhook_url() + (f"?{request.url.query}" if request.url.query else "")
+    if not hubspot.valid_signature(request.method, uri, body, request.headers.get("x-hubspot-signature-v3", ""), request.headers.get("x-hubspot-request-timestamp", "")):
+        raise HTTPException(401, "Invalid signature")
+    try:
+        events = json.loads(body or b"[]")
+    except ValueError:
+        events = []
+    hubs = {str(e.get("portalId")) for e in events if isinstance(e, dict) and e.get("portalId") is not None} if isinstance(events, list) else set()
+    if not hubs:
+        return
+    for integration in db.exec(select(Integration).where(Integration.provider == "hubspot", Integration.status == "connected")).all():
+        if str((integration.settings or {}).get("hub_id", "")) in hubs:
+            hubspot.sync_soon(db, integration)
+    db.commit()
+
+
 @router.get("/api/integrations/{integration_id}/options")
 async def options(integration_id: str, spreadsheet: str = "", tab: str = "", who: Principal = Depends(principal), db: Session = Depends(get_session)):
     """What the settings screen offers: Zoho statuses and fields; a sheet's tabs and headers; calendars;
@@ -266,6 +370,8 @@ async def options(integration_id: str, spreadsheet: str = "", tab: str = "", who
     with _provider_errors(db, integration):
         if integration.provider == "zoho_crm":
             return await zoho.lead_options(db, integration)
+        if integration.provider == "hubspot":
+            return await hubspot.options(db, integration)
         if integration.provider == "google_calendar":
             return {"calendars": await google.calendars(db, integration)}
         if integration.provider == "calendly":

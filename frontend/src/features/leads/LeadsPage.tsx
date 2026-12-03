@@ -5,7 +5,7 @@ import { Modal } from '@/components/Modal'
 import { Avatar, Badge, EmptyState, Field, IconChip, PageHead, Spinner } from '@/components/ui'
 import { api, type Client, type LeadInput, type LeadList, type LeadSource, type LeadStatus } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
-import { LEAD_STATUS, OUTCOME, SOURCE, leadName } from '@/lib/leads'
+import { LEAD_STATUS, OUTCOME, SOURCE, leadName, sourceLabel } from '@/lib/leads'
 import { ImportLeadsModal } from './ImportLeadsModal'
 import { LeadModal } from './LeadModal'
 
@@ -205,7 +205,7 @@ export function LeadsPage({ clients, navigate }: { clients: Client[]; navigate: 
                         </span>
                       </td>
                       <td>{lead.outcome ? <Badge tone={OUTCOME[lead.outcome].tone}>{OUTCOME[lead.outcome].label}</Badge> : <span className="faint">–</span>}</td>
-                      <td className="muted nowrap">{SOURCE[lead.source] ?? lead.source}</td>
+                      <td className="muted nowrap">{sourceLabel(lead)}</td>
                       <td className="num">{lead.attempts}</td>
                       <td className="num muted nowrap">{lead.last_called_at ? timeAgo(lead.last_called_at) : '–'}</td>
                     </tr>

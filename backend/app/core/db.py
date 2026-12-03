@@ -212,14 +212,15 @@ class KnowledgeDoc(SQLModel, table=True):
 
 
 class Integration(SQLModel, table=True):
-    """A client's connection to an outside tool (app.integrations): Zoho CRM, Google Sheets or
-    Google Calendar. One per provider per client. OAuth tokens are encrypted (app.core.crypto)."""
+    """A client's connection to an outside tool (app.integrations): Zoho CRM, HubSpot, Google Sheets,
+    Google Calendar or Calendly. One per provider per client. OAuth tokens are encrypted
+    (app.core.crypto)."""
 
     __table_args__ = (UniqueConstraint("client_id", "provider", name="uq_integration_client_provider"),)
 
     id: str = Field(default_factory=_id, primary_key=True)
     client_id: str = Field(foreign_key="client.id", index=True)
-    provider: str  # zoho_crm | google_sheets | google_calendar | calendly
+    provider: str  # zoho_crm | hubspot | google_sheets | google_calendar | calendly
     status: str = "connected"  # connected | error
     account: str = ""  # who is connected: Zoho organisation, Google email
     # Provider settings (non-secret): Zoho api/accounts domains, which statuses mean "new",
@@ -248,6 +249,8 @@ class SyncJob(SQLModel, table=True):
     attempts: int = 0
     next_at: datetime = Field(default_factory=_now)
     message: str = ""  # what was written, or why it failed
+    # Steps already done, so a retry doesn't repeat them (HubSpot: contact, call, task, deal ids).
+    progress: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=True))
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 
@@ -297,6 +300,7 @@ def init_db() -> None:
         conn.execute(text("UPDATE callsession SET lead_id = '' WHERE lead_id IS NULL"))
         conn.execute(text("UPDATE callsession SET campaign_id = '' WHERE campaign_id IS NULL"))
         conn.execute(text("UPDATE campaign SET always_on = 0 WHERE always_on IS NULL"))
+        conn.execute(text("UPDATE syncjob SET progress = '{}' WHERE progress IS NULL"))
         # create_all() doesn't add indexes to tables that already existed.
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_callsession_lead_id ON callsession (lead_id)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_callsession_campaign_id ON callsession (campaign_id)"))
