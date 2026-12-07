@@ -44,11 +44,12 @@ PUBLIC_API_PATHS = {
     "/api/auth/logout",
     "/api/auth/me",
     "/api/demo/order-status",
-    # OAuth sign-ins come back here from Zoho/Google/Calendly/HubSpot; checked by signed state + cookie.
+    # OAuth sign-ins come back here from Zoho/Google/Calendly/HubSpot/Salesforce; checked by signed state + cookie.
     "/api/integrations/zoho/callback",
     "/api/integrations/google/callback",
     "/api/integrations/calendly/callback",
     "/api/integrations/hubspot/callback",
+    "/api/integrations/salesforce/callback",
     # HubSpot webhooks: checked by HubSpot's request signature (the app's client secret).
     "/api/integrations/hubspot/webhook",
 }
@@ -87,7 +88,7 @@ CLIENT_ROUTES: list[tuple[set[str], re.Pattern[str]]] = [
     ({"POST"}, re.compile(rf"/api/clients/{_ID}/knowledge")),
     ({"GET", "PUT", "DELETE"}, re.compile(rf"/api/knowledge/{_ID}")),
     ({"GET"}, re.compile(r"/api/integrations")),
-    ({"POST"}, re.compile(r"/api/integrations/(zoho_crm|hubspot|google_sheets|google_calendar|calendly)/connect")),
+    ({"POST"}, re.compile(r"/api/integrations/(zoho_crm|hubspot|salesforce|google_sheets|google_calendar|calendly)/connect")),
     ({"PUT", "DELETE"}, re.compile(rf"/api/integrations/{_ID}")),
     ({"GET"}, re.compile(rf"/api/integrations/{_ID}/(options|activity)")),
     ({"POST"}, re.compile(rf"/api/integrations/{_ID}/sync")),

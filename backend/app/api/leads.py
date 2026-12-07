@@ -9,8 +9,9 @@ from sqlalchemy import delete, func, or_
 from sqlmodel import Session, select
 
 from app.api.deps import agent_or_404, call_out, client_or_404, line_or_404, require_provider_keys
-from app.core.db import CallSession, CampaignEntry, Lead, get_session
+from app.core.db import CallSession, CampaignEntry, Integration, Lead, get_session
 from app.core.security import Principal, principal
+from app.integrations import salesforce
 from app.outreach.leads import LEAD_STATUSES, field_key, mark_calling, normalize_phone, now
 from app.telephony.outbound import place_call
 
@@ -160,7 +161,15 @@ def import_leads(client_id: str, body: ImportIn, who: Principal = Depends(princi
 def get_lead(lead_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
     lead = _lead_or_404(db, lead_id, who)
     calls = db.exec(select(CallSession).where(CallSession.lead_id == lead.id).order_by(CallSession.started_at.desc()).limit(50)).all()
-    return {**lead_out(lead), "calls": [call_out(c, who) for c in calls]}
+    return {**lead_out(lead), "crm_url": _crm_url(db, lead), "calls": [call_out(c, who) for c in calls]}
+
+
+def _crm_url(db: Session, lead: Lead) -> str:
+    """The lead's page in its CRM, when the browser can't work it out itself (Salesforce: the org's address)."""
+    if not lead.external_id.startswith("salesforce:"):
+        return ""
+    integration = db.exec(select(Integration).where(Integration.client_id == lead.client_id, Integration.provider == "salesforce")).first()
+    return salesforce.record_url(integration, lead) if integration else ""
 
 
 @router.put("/api/leads/{lead_id}")

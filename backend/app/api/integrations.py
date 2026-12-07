@@ -1,7 +1,7 @@
-"""Integrations: a client connects Zoho CRM, HubSpot, Google Sheets, Google Calendar or Calendly
-(app.integrations).
+"""Integrations: a client connects Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar or
+Calendly (app.integrations).
 
-Connect -> the provider's sign-in -> /api/integrations/{zoho|hubspot|google|calendly}/callback -> back
+Connect -> the provider's sign-in -> /api/integrations/{zoho|hubspot|salesforce|google|calendly}/callback -> back
 to the Integrations page. The callback is public (the provider sends the browser there) and trusts
 only the signed state plus the nonce cookie set by Connect.
 
@@ -24,7 +24,7 @@ from sqlmodel import Session, select
 from app.api.deps import client_or_404
 from app.core.db import Agent, Integration, Lead, SyncJob, get_session
 from app.core.security import Principal, principal
-from app.integrations import calendly, google, hubspot, oauth, zoho
+from app.integrations import calendly, google, hubspot, oauth, salesforce, zoho
 from app.integrations.oauth import PROVIDERS, OAuthError, ReconnectNeeded
 from app.integrations.sync import sync_now
 from app.outreach.leads import OUTCOMES, display_name, now
@@ -104,7 +104,11 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
         if PROVIDERS[provider]["app"] != app:
             raise OAuthError("The sign-in came back to the wrong place. Start again.")
         if params.get("error"):
-            raise OAuthError("Access wasn't allowed, so nothing was connected." if params["error"] in ("access_denied", "access-denied") else f"The sign-in failed ({params['error']}).")
+            if params["error"] in ("access_denied", "access-denied") and "denied" in params.get("error_description", "denied"):
+                raise OAuthError("Access wasn't allowed, so nothing was connected.")
+            detail = params.get("error_description", "")[:200]
+            hint = " If your Salesforce admin controls which apps may connect, ask them to allow VoicePilot." if app == "salesforce" else ""
+            raise OAuthError(f"The sign-in failed ({params['error']}{': ' + detail if detail else ''}).{hint}")
         if not params.get("code"):
             raise OAuthError("The sign-in didn't complete. Start again.")
         tokens, settings, account = await oauth.exchange_code(provider, params["code"], params, nonce or "")
@@ -118,10 +122,11 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
     reconnect = integration is not None
     previous_user = (integration.settings or {}).get("user_uri") if integration else None
     previous_hub = (integration.settings or {}).get("hub_id") if integration else None
+    previous_org = (integration.settings or {}).get("org_id") if integration else None
     if integration is None:
         integration = Integration(client_id=client_id, provider=provider)
-    elif provider == "hubspot" and previous_hub != settings.get("hub_id"):
-        # Another HubSpot account: start afresh (its contacts and lists are different).
+    elif (provider == "hubspot" and previous_hub != settings.get("hub_id")) or (provider == "salesforce" and previous_org != settings.get("org_id")):
+        # Another HubSpot account or Salesforce org: start afresh (its records and lists are different).
         reconnect = False
         integration.settings, integration.sync_cursor, integration.last_sync_at, integration.last_sync_result = {}, "", None, {}
         integration.created_at = now()
@@ -140,6 +145,11 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
             db.add(integration)
             db.commit()
             await hubspot.ensure_properties(db, integration)
+        elif provider == "salesforce" and not reconnect:
+            integration.settings = {**integration.settings, **salesforce.default_settings(await salesforce.lead_statuses(db, integration))}
+            db.add(integration)
+            db.commit()
+            await salesforce.task_values(db, integration)
         elif provider == "google_calendar" and not reconnect:
             integration.settings = {**google.calendar_defaults(), **integration.settings}
         elif provider == "google_sheets" and not reconnect:
@@ -209,6 +219,38 @@ class HubSpotSettings(BaseModel):
         return [k for k in OUTCOMES if k in v]
 
 
+class SalesforceSettings(BaseModel):
+    source: Literal["all", "campaign"] = "all"
+    campaign_id: str = Field(default="", max_length=18)
+    new_statuses: list[str] = Field(default_factory=list, max_length=50)
+    recent_days: int = Field(default=0, ge=0, le=30)
+    extra_fields: list[str] = Field(default_factory=list, max_length=salesforce.MAX_EXTRA_FIELDS)
+    status_map: dict[str, str] = Field(default_factory=dict)
+    field_map: dict[str, str] = Field(default_factory=dict)
+    vp_map: dict[str, str] = Field(default_factory=dict)
+    log_calls: bool = True
+    mark_dnc: bool = True
+    rate_hot: bool = False
+    task_outcomes: list[str] = Field(default_factory=list)
+    member_status: str = Field(default="", max_length=120)
+    add_other_leads: bool = True
+
+    @field_validator("status_map")
+    @classmethod
+    def _outcomes(cls, v: dict[str, str]) -> dict[str, str]:
+        return {k: s for k, s in v.items() if k in (*OUTCOMES, "unreachable") and s}
+
+    @field_validator("vp_map")
+    @classmethod
+    def _ours(cls, v: dict[str, str]) -> dict[str, str]:
+        return {k: f for k, f in v.items() if k in salesforce.VP_FIELDS and f}
+
+    @field_validator("task_outcomes")
+    @classmethod
+    def _task_outcomes(cls, v: list[str]) -> list[str]:
+        return [k for k in OUTCOMES if k in v]
+
+
 class SheetsSettings(BaseModel):
     spreadsheet: str = Field(max_length=500)  # link or id
     tab: str = Field(max_length=200)
@@ -251,7 +293,7 @@ def _provider_errors(db: Session, integration: Integration):
         db.add(integration)
         db.commit()
         raise HTTPException(409, str(e)) from e
-    except (zoho.ZohoError, google.GoogleError, calendly.CalendlyError, hubspot.HubSpotError) as e:
+    except (zoho.ZohoError, google.GoogleError, calendly.CalendlyError, hubspot.HubSpotError, salesforce.SalesforceError) as e:
         raise HTTPException(422, str(e)) from e
     except httpx.HTTPError as e:
         logger.warning(f"{integration.provider} lookup failed: {e!r}")
@@ -271,6 +313,8 @@ async def update_settings(integration_id: str, body: dict, who: Principal = Depe
         new = ZohoSettings.model_validate(body).model_dump()
     elif integration.provider == "hubspot":
         new = await _hubspot_settings(db, integration, HubSpotSettings.model_validate(body))
+    elif integration.provider == "salesforce":
+        new = await _salesforce_settings(db, integration, SalesforceSettings.model_validate(body))
     elif integration.provider == "google_sheets":
         parsed = SheetsSettings.model_validate(body)
         sid = google.spreadsheet_id(parsed.spreadsheet)
@@ -341,6 +385,54 @@ async def _hubspot_settings(db: Session, integration: Integration, parsed: HubSp
     return new
 
 
+async def _salesforce_settings(db: Session, integration: Integration, parsed: SalesforceSettings) -> dict:
+    """Check the Salesforce settings against the org (statuses, fields, campaign) and work out what
+    else changes: choosing another campaign (or all leads) starts the import afresh."""
+    current = integration.settings or {}
+    with _provider_errors(db, integration):
+        desc = await salesforce.describe(db, integration, "Lead")
+        statuses = {st["value"] for st in await salesforce.lead_statuses(db, integration, desc)}
+        writable = {f["name"]: f for f in salesforce.writable_fields(desc)}
+        readable = {f["name"] for f in salesforce.readable_fields(desc)}
+        new = parsed.model_dump()
+        new["status_map"] = {k: v for k, v in parsed.status_map.items() if v in statuses}
+        new["new_statuses"] = [st for st in parsed.new_statuses if st in statuses]
+        plain = salesforce.TEXT_TYPES + salesforce.NUMBER_TYPES
+        new["field_map"] = {k: v for k, v in parsed.field_map.items() if v in writable and writable[v]["type"] in plain}
+        new["vp_map"] = {k: v for k, v in parsed.vp_map.items() if v in writable and writable[v]["type"] in salesforce.VP_FIELDS[k]}
+        chosen = [*new["field_map"].values(), *new["vp_map"].values()]
+        twice = next((f for f in chosen if chosen.count(f) > 1), None)
+        if twice:
+            raise HTTPException(422, f"“{writable[twice]['label']}” is chosen twice. Each Salesforce field can be filled from one thing only.")
+        new["field_types"] = {f: {"type": writable[f]["type"], "length": writable[f]["length"]} for f in chosen}
+        new["extra_fields"] = [f for f in parsed.extra_fields if f in readable]
+        if parsed.rate_hot:
+            rating = next((f for f in desc.get("fields", []) if f.get("name") == "Rating"), {})
+            new["rate_hot"] = bool(rating.get("updateable")) and any(v.get("value") == "Hot" for v in rating.get("picklistValues") or [])
+        if parsed.source == "campaign":
+            if not parsed.campaign_id:
+                raise HTTPException(422, "Choose the Salesforce campaign whose members get called.")
+            match = next((c for c in await salesforce.campaigns(db, integration) if c["id"] == parsed.campaign_id), None)
+            if match is None:
+                raise HTTPException(422, "That Salesforce campaign wasn't found. Choose another one.")
+            new["campaign_name"] = match["name"]
+            same = current.get("campaign_id") == parsed.campaign_id and current.get("source") == "campaign"
+            new["campaign_chosen_at"] = current.get("campaign_chosen_at", "") if same else now().isoformat()
+            if parsed.member_status not in {st["label"] for st in match["statuses"]}:
+                new["member_status"] = ""
+        else:
+            new["campaign_id"], new["campaign_name"], new["campaign_chosen_at"], new["member_status"] = "", "", "", ""
+        new["task_values"] = await salesforce.task_values(db, integration)  # kept: looked up once
+    if (parsed.source, new["campaign_id"]) != (current.get("source", "all"), current.get("campaign_id", "")):
+        integration.sync_cursor = ""  # another source: read it from the start
+        integration.last_sync_at = None
+    elif new["extra_fields"] != current.get("extra_fields", []):
+        integration.sync_cursor = ""  # fetch the newly chosen fields for every lead
+    if new["extra_fields"] != current.get("extra_fields", []):
+        new["hidden_fields"] = {}  # look again at which fields can be read
+    return new
+
+
 @router.post("/api/integrations/hubspot/webhook", status_code=204)
 async def hubspot_webhook(request: Request, db: Session = Depends(get_session)):
     """HubSpot says contacts changed (webhook subscriptions on N3X's HubSpot app). Signed with the
@@ -364,14 +456,16 @@ async def hubspot_webhook(request: Request, db: Session = Depends(get_session)):
 
 @router.get("/api/integrations/{integration_id}/options")
 async def options(integration_id: str, spreadsheet: str = "", tab: str = "", who: Principal = Depends(principal), db: Session = Depends(get_session)):
-    """What the settings screen offers: Zoho statuses and fields; a sheet's tabs and headers; calendars;
-    Calendly event types."""
+    """What the settings screen offers: Zoho statuses and fields; HubSpot and Salesforce statuses, fields,
+    lists or campaigns; a sheet's tabs and headers; calendars; Calendly event types."""
     integration = _integration_or_404(db, integration_id, who)
     with _provider_errors(db, integration):
         if integration.provider == "zoho_crm":
             return await zoho.lead_options(db, integration)
         if integration.provider == "hubspot":
             return await hubspot.options(db, integration)
+        if integration.provider == "salesforce":
+            return await salesforce.options(db, integration)
         if integration.provider == "google_calendar":
             return {"calendars": await google.calendars(db, integration)}
         if integration.provider == "calendly":
