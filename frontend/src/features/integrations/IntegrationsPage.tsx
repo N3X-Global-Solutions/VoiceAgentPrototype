@@ -8,6 +8,7 @@ import { ActivityModal } from './ActivityModal'
 import { CalendarSettingsModal } from './CalendarSettingsModal'
 import { CalendlySettingsModal } from './CalendlySettingsModal'
 import { HubSpotSettingsModal } from './HubSpotSettingsModal'
+import { HubSpotTokenModal } from './HubSpotTokenModal'
 import { SalesforceSettingsModal } from './SalesforceSettingsModal'
 import { SheetsSettingsModal } from './SheetsSettingsModal'
 import { ZohoSettingsModal } from './ZohoSettingsModal'
@@ -88,6 +89,7 @@ function facts(i: Integration): { rows: [string, string][]; setup?: string } {
   }
   if (i.provider === 'google_sheets') rows.push(['Tab', String(s.tab ?? '–')])
   if (i.provider === 'hubspot') {
+    rows.push(['Connection', s.auth === 'token' ? 'Private app token' : 'HubSpot sign-in'])
     if (s.source === 'list' && !s.list_id) return { rows, setup: 'Choose the HubSpot list to import in Settings.' }
     rows.push(['Imports', s.source === 'list' ? `List: ${String(s.list_name || s.list_id)}` : 'All contacts'])
   }
@@ -104,6 +106,21 @@ function facts(i: Integration): { rows: [string, string][]; setup?: string } {
   return { rows }
 }
 
+/** Scopes a HubSpot private app token lacks (deals): connected, but that part won't work. */
+const missingScopes = (i: Integration): string[] => {
+  const m = (i.settings as Record<string, unknown>).missing_scopes
+  return Array.isArray(m) ? m.map(String) : []
+}
+
+const scopeEffects = (scopes: string[]): string => {
+  const parts = [
+    scopes.some((x) => x.includes('deals')) && 'creating deals',
+    scopes.includes('crm.lists.read') && 'importing a list',
+    scopes.includes('crm.schemas.contacts.write') && 'the VoicePilot contact properties',
+  ].filter(Boolean)
+  return parts.join(', ') || 'some features'
+}
+
 /** Client portal: connect Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar and Calendly. */
 export function IntegrationsPage({ clients, notice, navigate }: { clients: Client[]; notice?: { ok: boolean; text: string }; navigate: Navigate }) {
   const client = clients[0] // client logins only: their own client
@@ -111,6 +128,7 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [open, setOpen] = useState<{ kind: 'settings' | 'activity'; integration: Integration } | null>(null)
+  const [pasting, setPasting] = useState<'new' | 'renew' | null>(null) // HubSpot access token modal
   const [banner, setBanner] = useState(notice)
   const [tick, setTick] = useState(0)
   const reload = () => setTick((n) => n + 1)
@@ -161,7 +179,9 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
     })
 
   const disconnect = (i: Integration) => {
-    if (!confirm(`Disconnect ${BRAND[i.provider].name}? Leads already imported stay; nothing more is imported or written back.`)) return
+    const token = i.provider === 'hubspot' && (i.settings as Record<string, unknown>).auth === 'token'
+    const extra = token ? '\n\nThe access token keeps working until you also delete the VoicePilot private app in HubSpot.' : ''
+    if (!confirm(`Disconnect ${BRAND[i.provider].name}? Leads already imported stay; nothing more is imported or written back.${extra}`)) return
     setOpen(null)
     void run(`off-${i.id}`, () => api.disconnectIntegration(i.id))
   }
@@ -221,6 +241,15 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
                 ))}
               </dl>
               {info.setup && <p className="int-note tone-amber">{info.setup}</p>}
+              {i?.provider === 'hubspot' && missingScopes(i).length > 0 && (
+                <p className="int-note tone-amber">
+                  The private app is missing {missingScopes(i).join(', ')}, so {scopeEffects(missingScopes(i))} won't work. Tick them on its Scopes tab in HubSpot, then{' '}
+                  <button type="button" className="link-button" onClick={() => setPasting('renew')}>
+                    paste the token again
+                  </button>
+                  .
+                </p>
+              )}
               {i?.last_error && <p className="int-note tone-red">{i.last_error}</p>}
             </>
           ) : broken ? (
@@ -237,9 +266,20 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
           )}
         </div>
 
-        <footer className="int-foot">
+        <footer className={`int-foot${!soon && !i && data?.token ? ' stack' : ''}`}>
           {soon ? (
             <span className="muted small">We're adding this next.</span>
+          ) : !i && data?.token ? (
+            <>
+              {data.available && (
+                <button className="btn btn-primary" disabled={!!busy} onClick={() => void connect(key as IntegrationProvider)}>
+                  {busy === `connect-${key}` ? <Spinner /> : <Icon name="link" size={15} />} Connect {brand.name}
+                </button>
+              )}
+              <button className={`btn ${data.available ? 'btn-ghost btn-sm' : 'btn-primary'}`} disabled={!!busy} onClick={() => setPasting('new')}>
+                <Icon name="lock" size={data.available ? 14 : 15} /> {data.available ? 'Or use a private app access token' : `Connect ${brand.name} with an access token`}
+              </button>
+            </>
           ) : !i ? (
             data?.available ? (
               <button className="btn btn-primary" disabled={!!busy} onClick={() => void connect(key as IntegrationProvider)}>
@@ -250,9 +290,15 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
             )
           ) : broken ? (
             <>
-              <button className="btn btn-primary btn-sm" disabled={!!busy || !data?.available} onClick={() => void connect(i.provider)}>
-                <Icon name="link" size={14} /> Connect again
-              </button>
+              {data?.token && ((i.settings as Record<string, unknown>).auth === 'token' || !data.available) ? (
+                <button className="btn btn-primary btn-sm" disabled={!!busy} onClick={() => setPasting('renew')}>
+                  <Icon name="lock" size={14} /> Paste a new token
+                </button>
+              ) : (
+                <button className="btn btn-primary btn-sm" disabled={!!busy || !data?.available} onClick={() => void connect(i.provider)}>
+                  <Icon name="link" size={14} /> Connect again
+                </button>
+              )}
               <button className="btn btn-ghost btn-sm" onClick={() => disconnect(i)}>
                 Disconnect
               </button>
@@ -320,7 +366,7 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
         ))
       )}
 
-      {cards && cards.every((c) => !c.available) && (
+      {cards && cards.every((c) => !c.available && !c.token) && (
         <div className="card">
           <EmptyState icon="link" tone="gray" title="Integrations aren't set up on this server yet">
             Your administrator needs to add the Zoho, HubSpot, Salesforce, Google and Calendly app keys to the server first.
@@ -328,6 +374,18 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
         </div>
       )}
 
+      {pasting && (
+        <HubSpotTokenModal
+          clientId={client.id}
+          renewing={pasting === 'renew'}
+          onClose={() => setPasting(null)}
+          onConnected={() => {
+            setPasting(null)
+            setBanner({ ok: true, text: 'hubspot' })
+            reload()
+          }}
+        />
+      )}
       {open?.kind === 'activity' && <ActivityModal integration={open.integration} onClose={() => setOpen(null)} />}
       {open?.kind === 'settings' && open.integration.provider === 'zoho_crm' && (
         <ZohoSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />

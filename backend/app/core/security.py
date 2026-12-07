@@ -89,6 +89,7 @@ CLIENT_ROUTES: list[tuple[set[str], re.Pattern[str]]] = [
     ({"GET", "PUT", "DELETE"}, re.compile(rf"/api/knowledge/{_ID}")),
     ({"GET"}, re.compile(r"/api/integrations")),
     ({"POST"}, re.compile(r"/api/integrations/(zoho_crm|hubspot|salesforce|google_sheets|google_calendar|calendly)/connect")),
+    ({"POST"}, re.compile(r"/api/integrations/hubspot/token")),
     ({"PUT", "DELETE"}, re.compile(rf"/api/integrations/{_ID}")),
     ({"GET"}, re.compile(rf"/api/integrations/{_ID}/(options|activity)")),
     ({"POST"}, re.compile(rf"/api/integrations/{_ID}/sync")),

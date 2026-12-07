@@ -24,6 +24,10 @@ runs once, even if the job is retried (the job's `progress`):
 Leads that aren't from HubSpot (inbound callers, leads added here) are found in HubSpot by phone or
 email, or added as new contacts if they answered (`add_other_leads`), then written back the same way.
 
+Connecting: either the client signs in (N3X's OAuth app), or pastes the access token of a private app
+they create in their own HubSpot account with the scopes in TOKEN_SCOPES (check_token). Both reach the
+same API with a bearer token, so everything below works the same either way.
+
 A lead's external_id is "hubspot:<hub id>:<contact id>". Contact ids belong to one HubSpot account,
 so a lead from another account is never written to the account connected now.
 """
@@ -38,6 +42,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
+import httpx
 from loguru import logger
 from sqlmodel import Session, select
 
@@ -117,6 +122,20 @@ VOICEPILOT_PROPS = [
     {"name": "voicepilot_callback_time", "label": "VoicePilot call-back time", "type": "string", "fieldType": "text", "description": "When the contact asked to be called back, in their words."},
     {"name": "voicepilot_appointment", "label": "VoicePilot appointment", "type": "string", "fieldType": "text", "description": "Appointment booked during a VoicePilot AI call."},
 ]
+
+
+# What a private app needs ticked for VoicePilot (the OAuth app's scopes without "oauth").
+TOKEN_SCOPES = [
+    "crm.objects.contacts.read",
+    "crm.objects.contacts.write",
+    "crm.schemas.contacts.read",
+    "crm.schemas.contacts.write",
+    "crm.lists.read",
+    "crm.objects.deals.read",
+    "crm.objects.deals.write",
+]
+# Without these, nothing works; the others only switch off lists, deals or VoicePilot's fields.
+TOKEN_ESSENTIAL = ["crm.objects.contacts.read", "crm.objects.contacts.write", "crm.schemas.contacts.read"]
 
 
 class HubSpotError(Exception):
@@ -199,6 +218,52 @@ def contact_id(integration: Integration, lead: Lead) -> str | None:
         return None
     hub, _, cid = lead.external_id.removeprefix("hubspot:").partition(":")
     return cid if cid and hub == str(integration.settings.get("hub_id", "")) else None
+
+
+# ---------------------------------------------------------------- connecting with a private app token
+
+
+async def check_token(token: str) -> dict:
+    """Check a private app access token the client pasted. Returns the connection's settings (hub id,
+    scopes) and a label; raises HubSpotError saying what's wrong (not accepted, missing scopes)."""
+    headers = {"Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(timeout=20) as http:
+        # Which account the token belongs to.
+        info: dict = {}
+        for path in ("/account-info/v3/details", f"/account-info/{V}/details"):
+            resp = await http.get(f"{API}{path}", headers=headers)
+            if resp.status_code == 401:
+                raise HubSpotError("HubSpot didn't accept this token. Copy the private app's access token again (it starts with “pat-”) and paste the whole of it.", 401)
+            if resp.status_code < 300:
+                info = resp.json()
+                break
+        hub_id = str(info.get("portalId") or "")
+        # Which scopes the private app has (best effort: if HubSpot won't say, the checks below still run).
+        scopes: list[str] = []
+        try:
+            look = await http.post(f"{API}/oauth/v2/private-apps/get/access-token-info", json={"tokenKey": token})
+            if look.status_code < 300:
+                data = look.json()
+                scopes = [str(x) for x in data.get("scopes") or []]
+                hub_id = hub_id or str(data.get("hubId") or "")
+        except (httpx.HTTPError, ValueError):
+            pass
+        if not hub_id:
+            raise HubSpotError("HubSpot didn't say which account this token belongs to. Check that it's a private app's access token, then try again.")
+        missing = [x for x in TOKEN_SCOPES if x not in scopes] if scopes else []
+        if any(x in TOKEN_ESSENTIAL for x in missing):
+            raise HubSpotError(f"The private app is missing scopes VoicePilot needs: {', '.join(missing)}. Tick them on the app's Scopes tab in HubSpot, save, and paste the token again.")
+        if not scopes:
+            # Couldn't read the scopes: try what VoicePilot does all the time instead.
+            for method, path, kwargs, scope in (
+                ("GET", f"/crm/properties/{V}/contacts", {}, "crm.schemas.contacts.read"),
+                ("POST", f"/crm/objects/{V}/contacts/search", {"json": {"limit": 1, "properties": ["email"]}}, "crm.objects.contacts.read"),
+            ):
+                resp = await http.request(method, f"{API}{path}", headers=headers, **kwargs)
+                if resp.status_code in (401, 403):
+                    raise HubSpotError(f"The private app can't do what VoicePilot needs (missing the {scope} scope at least). Tick these scopes on its Scopes tab in HubSpot: {', '.join(TOKEN_SCOPES)}.", resp.status_code)
+    settings = {"hub_id": hub_id, "hub_domain": "", "user": "", "scopes": scopes, "auth": "token", "missing_scopes": missing}
+    return {"settings": settings, "account": f"HubSpot account {hub_id}"}
 
 
 # ---------------------------------------------------------------- settings screen
