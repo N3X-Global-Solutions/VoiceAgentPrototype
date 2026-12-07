@@ -9,7 +9,7 @@ import { api, type CallSession, type Client, type Lead } from '@/lib/api'
 import { formatDate, timeAgo } from '@/lib/format'
 import { LEAD_STATUS, OUTCOME, crmLink, leadName, sourceLabel } from '@/lib/leads'
 
-type Detail = Lead & { calls: CallSession[] }
+type Detail = Lead & { calls: CallSession[]; crm_url?: string }
 
 /** One lead: what we know, what the agent learned on its calls, edit, call now, history. */
 export function LeadModal({

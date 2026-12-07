@@ -8,10 +8,11 @@ import { ActivityModal } from './ActivityModal'
 import { CalendarSettingsModal } from './CalendarSettingsModal'
 import { CalendlySettingsModal } from './CalendlySettingsModal'
 import { HubSpotSettingsModal } from './HubSpotSettingsModal'
+import { SalesforceSettingsModal } from './SalesforceSettingsModal'
 import { SheetsSettingsModal } from './SheetsSettingsModal'
 import { ZohoSettingsModal } from './ZohoSettingsModal'
 
-type Key = IntegrationProvider | 'hubspot' | 'salesforce'
+type Key = IntegrationProvider
 
 // Official logos, in frontend/public/brands (Google, Zoho, Calendly, HubSpot, Salesforce marks).
 const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: string; what: string; does: [string, string] }> = {
@@ -35,7 +36,7 @@ const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: str
     logo: '/brands/salesforce.svg',
     kind: 'CRM',
     what: 'Bring in Salesforce leads and log every call as an activity.',
-    does: ['New leads arrive on your Leads page', 'Lead status and a call task go back to Salesforce'],
+    does: ['New leads, or one campaign’s members, arrive on your Leads page within minutes', 'Calls, Lead Status and follow-up tasks go back to Salesforce'],
   },
   google_sheets: {
     name: 'Google Sheets',
@@ -65,7 +66,7 @@ const GROUPS: { title: string; text: string; items: Key[] }[] = [
   { title: 'Sheets and scheduling', text: 'Use a sheet as your lead list, and let agents book meetings during calls.', items: ['google_sheets', 'google_calendar', 'calendly'] },
 ]
 
-const SOON: Key[] = ['salesforce']
+const SOON: Key[] = [] // cards for integrations that are announced but not built yet
 const BOOKING: IntegrationProvider[] = ['google_calendar', 'calendly'] // nothing to import
 
 /** What a connected integration is doing right now, as label/value rows (and whether it needs setup). */
@@ -90,6 +91,10 @@ function facts(i: Integration): { rows: [string, string][]; setup?: string } {
     if (s.source === 'list' && !s.list_id) return { rows, setup: 'Choose the HubSpot list to import in Settings.' }
     rows.push(['Imports', s.source === 'list' ? `List: ${String(s.list_name || s.list_id)}` : 'All contacts'])
   }
+  if (i.provider === 'salesforce') {
+    if (s.source === 'campaign' && !s.campaign_id) return { rows, setup: 'Choose the Salesforce campaign to import in Settings.' }
+    rows.push(['Imports', s.source === 'campaign' ? `Campaign: ${String(s.campaign_name || s.campaign_id)}` : 'All open leads'])
+  }
   if (!i.last_sync_at) {
     rows.push(['Leads', 'First import in progress…'])
   } else {
@@ -99,7 +104,7 @@ function facts(i: Integration): { rows: [string, string][]; setup?: string } {
   return { rows }
 }
 
-/** Client portal: connect Zoho CRM, HubSpot, Google Sheets, Google Calendar and Calendly. */
+/** Client portal: connect Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar and Calendly. */
 export function IntegrationsPage({ clients, notice, navigate }: { clients: Client[]; notice?: { ok: boolean; text: string }; navigate: Navigate }) {
   const client = clients[0] // client logins only: their own client
   const [cards, setCards] = useState<IntegrationCard[] | null>(null)
@@ -318,7 +323,7 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
       {cards && cards.every((c) => !c.available) && (
         <div className="card">
           <EmptyState icon="link" tone="gray" title="Integrations aren't set up on this server yet">
-            Your administrator needs to add the Zoho, HubSpot, Google and Calendly app keys to the server first.
+            Your administrator needs to add the Zoho, HubSpot, Salesforce, Google and Calendly app keys to the server first.
           </EmptyState>
         </div>
       )}
@@ -329,6 +334,9 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
       )}
       {open?.kind === 'settings' && open.integration.provider === 'hubspot' && (
         <HubSpotSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
+      )}
+      {open?.kind === 'settings' && open.integration.provider === 'salesforce' && (
+        <SalesforceSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
       )}
       {open?.kind === 'settings' && open.integration.provider === 'google_sheets' && (
         <SheetsSettingsModal integration={open.integration} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />

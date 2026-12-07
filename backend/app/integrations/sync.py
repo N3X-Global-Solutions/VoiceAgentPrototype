@@ -1,7 +1,8 @@
 """The integrations background job (started in app.main), every TICK_SECS:
-- imports from each connected Zoho CRM, HubSpot and Google Sheet every SYNC_INTERVAL_SECS (and
-  HubSpot about 30 s after one of its webhooks says something changed);
-- runs due write-back jobs (call results to Zoho / HubSpot / the sheet), retrying failures a few times.
+- imports from each connected Zoho CRM, HubSpot, Salesforce and Google Sheet every SYNC_INTERVAL_SECS
+  (and HubSpot about 30 s after one of its webhooks says something changed);
+- runs due write-back jobs (call results to Zoho / HubSpot / Salesforce / the sheet), retrying
+  failures a few times.
 
 enqueue_write_back() is called when a call's analysis is ready, and when a campaign gives up on a
 lead. Jobs live in the database (SyncJob), so they survive restarts and provider outages.
@@ -15,21 +16,25 @@ from sqlmodel import Session, select
 
 from app.core import config
 from app.core.db import CallSession, Integration, Lead, SyncJob, engine
-from app.integrations import google, hubspot, zoho
+from app.integrations import google, hubspot, salesforce, zoho
 from app.integrations.oauth import ReconnectNeeded
 from app.outreach.leads import aware, now
 
 TICK_SECS = 20
 RETRY_DELAYS = (60, 300, 1800)  # then the job is marked failed
-IMPORTERS = {"zoho_crm": zoho.import_leads, "hubspot": hubspot.import_contacts, "google_sheets": google.import_rows}
+IMPORTERS = {"zoho_crm": zoho.import_leads, "hubspot": hubspot.import_contacts, "salesforce": salesforce.import_leads, "google_sheets": google.import_rows}
+# CRMs that also take leads from nowhere else (inbound callers, leads added here), if the client lets them.
+ADDS_OTHER_LEADS = ("hubspot", "salesforce")
 
 
 def _destination(lead: Lead) -> str:
-    """Where the lead's call results go: its CRM or sheet, or "" (maybe HubSpot, see below)."""
+    """Where the lead's call results go: its CRM or sheet, or "" (maybe HubSpot or Salesforce, see below)."""
     if lead.external_id.startswith("zoho:"):
         return "zoho_crm"
     if lead.external_id.startswith("hubspot:"):
         return "hubspot"
+    if lead.external_id.startswith("salesforce:"):
+        return "salesforce"
     if lead.source == "sheets":
         return "google_sheets"
     return ""
@@ -37,18 +42,22 @@ def _destination(lead: Lead) -> str:
 
 def enqueue_write_back(db: Session, lead: Lead, call_id: str, kind: str) -> None:
     """Queue the call result for the lead's CRM or sheet (if the client has one connected). Leads
-    from nowhere else (inbound callers, leads added here) go to HubSpot if the client lets it add
-    them. The caller commits."""
+    from nowhere else (inbound callers, leads added here) go to HubSpot or Salesforce if the client
+    lets it add them (the one connected first, if both are). The caller commits."""
     provider = _destination(lead)
     other = not provider and not lead.external_id and lead.source not in ("crm", "sheets")
     if other and kind != "call_result":
-        return  # never answered and not in HubSpot: nothing worth adding a contact for
+        return  # never answered and not in a CRM: nothing worth adding a record for
     if other:
-        provider = "hubspot"
-    if not provider:
+        crms = db.exec(
+            select(Integration).where(Integration.client_id == lead.client_id, Integration.provider.in_(ADDS_OTHER_LEADS), Integration.status == "connected").order_by(Integration.created_at)
+        ).all()
+        integration = next((i for i in crms if (i.settings or {}).get("add_other_leads", True)), None)
+    elif provider:
+        integration = db.exec(select(Integration).where(Integration.client_id == lead.client_id, Integration.provider == provider)).first()
+    else:
         return
-    integration = db.exec(select(Integration).where(Integration.client_id == lead.client_id, Integration.provider == provider)).first()
-    if integration is None or (other and not (integration.settings or {}).get("add_other_leads", True)):
+    if integration is None:
         return
     db.add(SyncJob(client_id=lead.client_id, integration_id=integration.id, lead_id=lead.id, call_id=call_id, kind=kind))
 
@@ -104,6 +113,8 @@ async def run_job(db: Session, job: SyncJob) -> None:
             raise LookupError("The connection or the lead was removed.")
         if integration.provider == "hubspot":
             message = await hubspot.write_back(db, integration, lead, call, job.kind, progress)
+        elif integration.provider == "salesforce":
+            message = await salesforce.write_back(db, integration, lead, call, job.kind, progress)
         else:
             writer = zoho.write_back if integration.provider == "zoho_crm" else google.write_back_row
             message = await writer(db, integration, lead, call, job.kind)

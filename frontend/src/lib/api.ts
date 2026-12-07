@@ -346,9 +346,9 @@ export type KnowledgeList = {
   limits: { prompt_chars: number; doc_chars: number; client_chars: number }
 }
 
-export type IntegrationProvider = 'zoho_crm' | 'hubspot' | 'google_sheets' | 'google_calendar' | 'calendly'
+export type IntegrationProvider = 'zoho_crm' | 'hubspot' | 'salesforce' | 'google_sheets' | 'google_calendar' | 'calendly'
 
-/** A client's connection to Zoho CRM, HubSpot, Google Sheets, Google Calendar or Calendly. Tokens never reach the browser. */
+/** A client's connection to Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar or Calendly. Tokens never reach the browser. */
 export type Integration = {
   id: string
   client_id: string
@@ -390,6 +390,18 @@ export type HubSpotOptions = {
   pipelines: { id: string; label: string; stages: { id: string; label: string }[] }[]
   problems: string[]
   hub_id: string
+}
+/** A Lead field in the client's Salesforce org (`length`: most characters a text field takes). */
+export type SalesforceField = { name: string; label: string; type: string; length: number }
+/** What the Salesforce settings screen offers. `problems`: lookups Salesforce refused (campaigns). */
+export type SalesforceOptions = {
+  statuses: { value: string; label: string; default: boolean }[]
+  fields: SalesforceField[]
+  properties: { name: string; label: string }[]
+  campaigns: { id: string; name: string; active: boolean; size: number; statuses: { label: string; responded: boolean }[] }[]
+  has_hot: boolean
+  problems: string[]
+  org_id: string
 }
 export type SheetOptions = { spreadsheet_id?: string; title: string; tabs: string[]; tab: string; headers: string[] }
 export type CalendarOptions = { calendars: { id: string; name: string; primary: boolean }[] }
@@ -552,7 +564,7 @@ export const api = {
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') query.set(k, String(v))
     return request<LeadList>(`/api/leads?${query}`)
   },
-  lead: (id: string) => request<Lead & { calls: CallSession[] }>(`/api/leads/${id}`),
+  lead: (id: string) => request<Lead & { calls: CallSession[]; crm_url?: string }>(`/api/leads/${id}`),
   addLead: (clientId: string, lead: LeadInput) => request<Lead>(`/api/clients/${clientId}/leads`, { method: 'POST', body: JSON.stringify(lead) }),
   importLeads: (clientId: string, rows: LeadInput[]) =>
     request<ImportResult>(`/api/clients/${clientId}/leads/import`, { method: 'POST', body: JSON.stringify({ rows, update_existing: true }) }),

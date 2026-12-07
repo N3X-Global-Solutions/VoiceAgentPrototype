@@ -1,17 +1,18 @@
 """OAuth for integrations: N3X registers one app per provider (Zoho API Console, Google Cloud
-Console, Calendly developer portal, HubSpot developer account); each client signs in to its own
-account and approves. Refresh
-tokens are stored encrypted on the Integration and access tokens are refreshed when they expire.
-Calendly's refresh tokens are single-use (each refresh returns a new one), so refreshes are
-serialised per connection.
+Console, Calendly developer portal, HubSpot developer account, Salesforce External Client App); each
+client signs in to its own account and approves. Refresh tokens are stored encrypted on the
+Integration and access tokens are refreshed when they expire. Calendly's and Salesforce's refresh
+tokens are single-use (each refresh returns a new one), so refreshes are serialised per connection.
 
 Security:
 - The state parameter is signed and carries a nonce that must match a short-lived HttpOnly cookie
   set when the client clicked Connect, so a sign-in can only finish in the browser that started it.
 - Zoho tells us which data centre the account is in (accounts-server, api_domain). Our client secret
   is sent there, so only real Zoho domains are accepted.
-- Calendly requires PKCE. The code verifier is derived from the nonce cookie with the server's
-  signing key, so it is never sent to the browser and needs no server-side storage.
+- Calendly and Salesforce require PKCE. The code verifier is derived from the nonce cookie with the
+  server's signing key, so it is never sent to the browser and needs no server-side storage.
+- Salesforce says which server the org lives on (instance_url). Our access token is sent there, so
+  only real Salesforce domains are accepted.
 """
 
 import asyncio
@@ -81,6 +82,13 @@ PROVIDERS: dict[str, dict] = {
             "crm.objects.deals.write",
         ],
     },
+    "salesforce": {
+        "name": "Salesforce",
+        "app": "salesforce",
+        # The External Client App must have these OAuth scopes selected: "Manage user data via APIs
+        # (api)" and "Perform requests at any time (refresh_token, offline_access)".
+        "scopes": ["api", "refresh_token"],
+    },
 }
 
 NONCE_COOKIE = "vas_oauth"
@@ -106,6 +114,11 @@ HUBSPOT_AUTH = "https://app.hubspot.com/oauth/authorize"
 HUBSPOT_OAUTH = f"https://api.hubapi.com/oauth/{config.HUBSPOT_API_VERSION}"
 HUBSPOT_TOKEN = f"{HUBSPOT_OAUTH}/token"
 
+SALESFORCE_LOGIN = config.SALESFORCE_LOGIN_URL
+SALESFORCE_TOKEN = f"{SALESFORCE_LOGIN}/services/oauth2/token"
+SALESFORCE_INSTANCE_ALLOWED = re.compile(r"^https://[a-z0-9-]+(\.[a-z0-9-]+)*\.(salesforce\.com|force\.com|cloudforce\.com|salesforce\.mil|sfcrmproducts\.cn)$", re.IGNORECASE)
+SALESFORCE_ID_URL = re.compile(r"/id/([A-Za-z0-9]{15,18})/([A-Za-z0-9]{15,18})/?$")
+
 
 class OAuthError(Exception):
     """Connecting failed; the message is shown to the client."""
@@ -122,6 +135,8 @@ def app_credentials(app: str) -> tuple[str, str]:
         return config.CALENDLY_CLIENT_ID, config.CALENDLY_CLIENT_SECRET
     if app == "hubspot":
         return config.HUBSPOT_CLIENT_ID, config.HUBSPOT_CLIENT_SECRET
+    if app == "salesforce":
+        return config.SALESFORCE_CLIENT_ID, config.SALESFORCE_CLIENT_SECRET
     return config.GOOGLE_CLIENT_ID, config.GOOGLE_CLIENT_SECRET
 
 
@@ -201,6 +216,18 @@ def authorize_url(provider: str, state: str, nonce: str) -> str:
     if info["app"] == "hubspot":
         params = {"client_id": client_id, "redirect_uri": redirect_uri("hubspot"), "scope": " ".join(info["scopes"]), "state": state}
         return f"{HUBSPOT_AUTH}?{urlencode(params)}"
+    if info["app"] == "salesforce":
+        params = {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri("salesforce"),
+            "scope": " ".join(info["scopes"]),
+            "state": state,
+            "code_challenge": pkce_challenge(pkce_verifier(nonce)),
+            "code_challenge_method": "S256",
+            "prompt": "login",  # always ask, so the client signs in to their own org, not one already open
+        }
+        return f"{SALESFORCE_LOGIN}/services/oauth2/authorize?{urlencode(params)}"
     if info["app"] == "zoho":
         params = {
             "scope": ",".join(info["scopes"]),
@@ -288,6 +315,47 @@ async def _exchange_hubspot(http: httpx.AsyncClient, code: str) -> tuple[dict, d
     return tokens, settings, info.get("hub_domain") or f"HubSpot account {hub_id}"
 
 
+async def _exchange_salesforce(http: httpx.AsyncClient, code: str, nonce: str) -> tuple[dict, dict, str]:
+    client_id, client_secret = app_credentials("salesforce")
+    resp = await http.post(
+        SALESFORCE_TOKEN,
+        data={"grant_type": "authorization_code", "code": code, "client_id": client_id, "client_secret": client_secret, "redirect_uri": redirect_uri("salesforce"), "code_verifier": pkce_verifier(nonce)},
+    )
+    data = resp.json() if resp.content else {}
+    if resp.status_code >= 300 or not data.get("access_token"):
+        logger.warning(f"Salesforce token exchange failed: {resp.status_code} {str(data)[:200]}")
+        reason = data.get("error_description") or data.get("error") or resp.status_code
+        raise OAuthError(f"Salesforce didn't accept the sign-in ({reason}). Check the External Client App's callback URL and Consumer Key, then try again.")
+    granted = set((data.get("scope") or "").split())
+    if granted and not ({"api", "full"} & granted):
+        raise OAuthError("Salesforce didn't allow API access. Add the “Manage user data via APIs (api)” scope to the External Client App, then connect again.")
+    if not data.get("refresh_token"):
+        raise OAuthError("Salesforce didn't allow ongoing access. Add the “Perform requests at any time (refresh_token, offline_access)” scope to the External Client App, then connect again.")
+    instance = (data.get("instance_url") or "").rstrip("/")
+    if not SALESFORCE_INSTANCE_ALLOWED.match(instance):
+        raise OAuthError("Salesforce returned an unexpected server address. Try again.")
+    ids = SALESFORCE_ID_URL.search(data.get("id") or "")
+    if not ids:
+        raise OAuthError("Salesforce didn't say which org signed in. Try again.")
+    org_id, user_id = ids.groups()
+    # The org's name and who connected, for the Integrations page (best effort).
+    org_name, username = "", ""
+    headers = {"Authorization": f"Bearer {data['access_token']}"}
+    base = f"{instance}/services/data/{config.SALESFORCE_API_VERSION}"
+    try:
+        org = await http.get(f"{base}/query", params={"q": "SELECT Name FROM Organization LIMIT 1"}, headers=headers)
+        if org.status_code < 300:
+            org_name = ((org.json().get("records") or [{}])[0]).get("Name") or ""
+        me = await http.get(f"{base}/sobjects/User/{user_id}", params={"fields": "Name,Username"}, headers=headers)
+        if me.status_code < 300:
+            username = me.json().get("Username") or ""
+    except (httpx.HTTPError, ValueError) as e:
+        logger.info(f"Salesforce org lookup failed: {e!r}")
+    settings = {"org_id": org_id, "user_id": user_id, "username": username, "instance_url": instance, "org_name": org_name}
+    tokens = {"refresh_token": data["refresh_token"], "access_token": data["access_token"], "expires_at": time.time() + 3600 - 60}
+    return tokens, settings, org_name or f"Salesforce org {org_id}"
+
+
 async def exchange_code(provider: str, code: str, params: dict[str, str], nonce: str = "") -> tuple[dict, dict, str]:
     """Trade the sign-in code for tokens. Returns (tokens, settings, account label)."""
     app = PROVIDERS[provider]["app"]
@@ -297,6 +365,8 @@ async def exchange_code(provider: str, code: str, params: dict[str, str], nonce:
             return await _exchange_calendly(http, code, nonce)
         if app == "hubspot":
             return await _exchange_hubspot(http, code)
+        if app == "salesforce":
+            return await _exchange_salesforce(http, code, nonce)
         if app == "zoho":
             accounts = (params.get("accounts-server") or ZOHO_ACCOUNTS).rstrip("/")
             if not ZOHO_ACCOUNTS_ALLOWED.match(accounts):
@@ -357,7 +427,7 @@ async def access_token(db: Session, integration: Integration, *, force: bool = F
     if not force and _usable(stored):
         return stored["access_token"]
     rejected = stored.get("access_token") if force else None
-    # One refresh at a time per connection: Calendly's refresh tokens work only once, and two calls
+    # One refresh at a time per connection: Calendly's and Salesforce's refresh tokens work only once, and two calls
     # refreshing together would lock the client out.
     async with _refreshing.setdefault(integration.id, asyncio.Lock()):
         latest = _committed_secrets(integration.id)
@@ -377,6 +447,8 @@ async def access_token(db: Session, integration: Integration, *, force: bool = F
                 resp = await http.post(CALENDLY_TOKEN, auth=(client_id, client_secret), data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client_id})
             elif app == "hubspot":
                 resp = await http.post(HUBSPOT_TOKEN, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
+            elif app == "salesforce":
+                resp = await http.post(SALESFORCE_TOKEN, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
             else:
                 url = f"{integration.settings.get('accounts_server', ZOHO_ACCOUNTS)}/oauth/v2/token" if app == "zoho" else GOOGLE_TOKEN
                 resp = await http.post(url, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
@@ -389,6 +461,9 @@ async def access_token(db: Session, integration: Integration, *, force: bool = F
             integration,
             {"access_token": data["access_token"], "refresh_token": data.get("refresh_token", ""), "expires_at": time.time() + int(data.get("expires_in") or 3600) - 60},
         )
+        instance = (data.get("instance_url") or "").rstrip("/")
+        if app == "salesforce" and SALESFORCE_INSTANCE_ALLOWED.match(instance) and instance != integration.settings.get("instance_url"):
+            integration.settings = {**integration.settings, "instance_url": instance}  # the org moved to another server
         integration.updated_at = now()
         db.add(integration)
         db.commit()
@@ -411,6 +486,8 @@ async def revoke(integration: Integration) -> None:
             elif app == "hubspot":
                 client_id, client_secret = app_credentials("hubspot")
                 await http.post(f"{HUBSPOT_TOKEN}/revoke", data={"client_id": client_id, "client_secret": client_secret, "token": refresh, "token_type_hint": "refresh_token"})
+            elif app == "salesforce":
+                await http.post(f"{SALESFORCE_LOGIN}/services/oauth2/revoke", data={"token": refresh})
             else:
                 await http.post(GOOGLE_REVOKE, data={"token": refresh})
     except httpx.HTTPError as e:
