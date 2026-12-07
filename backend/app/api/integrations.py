@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlmodel import Session, select
 
 from app.api.deps import client_or_404
+from app.core import crypto
 from app.core.db import Agent, Integration, Lead, SyncJob, get_session
 from app.core.security import Principal, principal
 from app.integrations import calendly, google, hubspot, oauth, salesforce, zoho
@@ -52,7 +53,7 @@ def list_integrations(client_id: str, who: Principal = Depends(principal), db: S
     client_or_404(db, who, client_id)
     connected = {i.provider: i for i in db.exec(select(Integration).where(Integration.client_id == client_id)).all()}
     return [
-        {"provider": p, "name": info["name"], "available": oauth.available(p), "integration": integration_out(connected[p]) if p in connected else None}
+        {"provider": p, "name": info["name"], "available": oauth.available(p), "token": p == "hubspot", "integration": integration_out(connected[p]) if p in connected else None}
         for p, info in PROVIDERS.items()
     ]
 
@@ -94,35 +95,25 @@ def _back(ok: bool, text: str) -> RedirectResponse:
     return resp
 
 
-@router.get("/api/integrations/{app}/callback")
-async def callback(app: str, request: Request, db: Session = Depends(get_session)):
-    params = dict(request.query_params)
-    nonce = request.cookies.get(oauth.NONCE_COOKIE)
-    try:
-        state = oauth.read_state(params.get("state", ""), nonce)
-        provider, client_id = state["p"], state["c"]
-        if PROVIDERS[provider]["app"] != app:
-            raise OAuthError("The sign-in came back to the wrong place. Start again.")
-        if params.get("error"):
-            if params["error"] in ("access_denied", "access-denied") and "denied" in params.get("error_description", "denied"):
-                raise OAuthError("Access wasn't allowed, so nothing was connected.")
-            detail = params.get("error_description", "")[:200]
-            hint = " If your Salesforce admin controls which apps may connect, ask them to allow VoicePilot." if app == "salesforce" else ""
-            raise OAuthError(f"The sign-in failed ({params['error']}{': ' + detail if detail else ''}).{hint}")
-        if not params.get("code"):
-            raise OAuthError("The sign-in didn't complete. Start again.")
-        tokens, settings, account = await oauth.exchange_code(provider, params["code"], params, nonce or "")
-    except OAuthError as e:
-        return _back(False, str(e))
-    except httpx.HTTPError as e:
-        logger.warning(f"OAuth callback couldn't reach the provider: {e!r}")
-        return _back(False, "Couldn't reach the sign-in service just now. Try connecting again in a minute.")
-
+async def _save_connection(db: Session, client_id: str, provider: str, tokens: dict, settings: dict, account: str) -> Integration:
+    """Store a new or renewed connection and fill in sensible defaults (shared by the sign-in
+    callback and HubSpot's pasted token)."""
+    if provider == "hubspot":
+        settings = {"auth": "oauth", "missing_scopes": [], **settings}
     integration = db.exec(select(Integration).where(Integration.client_id == client_id, Integration.provider == provider)).first()
     reconnect = integration is not None
     previous_user = (integration.settings or {}).get("user_uri") if integration else None
     previous_hub = (integration.settings or {}).get("hub_id") if integration else None
     previous_org = (integration.settings or {}).get("org_id") if integration else None
+    if integration is not None and provider == "hubspot":
+        # Signing in and pasting a token replace each other: drop the old tokens so a stale refresh
+        # token (or pasted token) doesn't linger. HubSpot's sign-in always gives a fresh refresh token.
+        if tokens.get("static"):
+            try:
+                await oauth.revoke(integration)  # was signed in: let go of that access (no-op if it was a token)
+            except Exception as e:
+                logger.warning(f"Couldn't revoke the old HubSpot sign-in: {e}")
+        integration.secrets = crypto.encrypt({})
     if integration is None:
         integration = Integration(client_id=client_id, provider=provider)
     elif (provider == "hubspot" and previous_hub != settings.get("hub_id")) or (provider == "salesforce" and previous_org != settings.get("org_id")):
@@ -162,7 +153,61 @@ async def callback(app: str, request: Request, db: Session = Depends(get_session
         db.commit()
     except Exception as e:
         logger.warning(f"{provider} connected, but setup lookups failed: {e}")
+        db.rollback()
+    db.refresh(integration)
+    return integration
+
+
+@router.get("/api/integrations/{app}/callback")
+async def callback(app: str, request: Request, db: Session = Depends(get_session)):
+    params = dict(request.query_params)
+    nonce = request.cookies.get(oauth.NONCE_COOKIE)
+    try:
+        state = oauth.read_state(params.get("state", ""), nonce)
+        provider, client_id = state["p"], state["c"]
+        if PROVIDERS[provider]["app"] != app:
+            raise OAuthError("The sign-in came back to the wrong place. Start again.")
+        if params.get("error"):
+            if params["error"] in ("access_denied", "access-denied") and "denied" in params.get("error_description", "denied"):
+                raise OAuthError("Access wasn't allowed, so nothing was connected.")
+            detail = params.get("error_description", "")[:200]
+            hint = " If your Salesforce admin controls which apps may connect, ask them to allow VoicePilot." if app == "salesforce" else ""
+            raise OAuthError(f"The sign-in failed ({params['error']}{': ' + detail if detail else ''}).{hint}")
+        if not params.get("code"):
+            raise OAuthError("The sign-in didn't complete. Start again.")
+        tokens, settings, account = await oauth.exchange_code(provider, params["code"], params, nonce or "")
+    except OAuthError as e:
+        return _back(False, str(e))
+    except httpx.HTTPError as e:
+        logger.warning(f"OAuth callback couldn't reach the provider: {e!r}")
+        return _back(False, "Couldn't reach the sign-in service just now. Try connecting again in a minute.")
+
+    await _save_connection(db, client_id, provider, tokens, settings, account)
     return _back(True, provider)
+
+
+class HubSpotTokenIn(BaseModel):
+    client_id: str
+    token: str = Field(min_length=10, max_length=500)
+
+
+@router.post("/api/integrations/hubspot/token")
+async def connect_hubspot_token(body: HubSpotTokenIn, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """Connect HubSpot with a private app's access token instead of signing in (works even when the
+    server has no HubSpot app set up). The token is checked before anything is saved."""
+    client_or_404(db, who, body.client_id)
+    token = body.token.strip()
+    if not token or any(c.isspace() for c in token):
+        raise HTTPException(422, "That doesn't look like an access token. Copy it again from the private app in HubSpot (it starts with “pat-”).")
+    try:
+        info = await hubspot.check_token(token)
+    except hubspot.HubSpotError as e:
+        raise HTTPException(422, str(e))
+    except httpx.HTTPError as e:
+        logger.warning(f"Couldn't reach HubSpot to check a token: {e!r}")
+        raise HTTPException(502, "Couldn't reach HubSpot just now. Try again in a minute.")
+    integration = await _save_connection(db, body.client_id, "hubspot", {"access_token": token, "static": True}, info["settings"], info["account"])
+    return integration_out(integration)
 
 
 @router.delete("/api/integrations/{integration_id}", status_code=204)

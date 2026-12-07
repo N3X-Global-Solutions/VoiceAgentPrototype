@@ -365,7 +365,8 @@ export type Integration = {
   updated_at: string
 }
 
-export type IntegrationCard = { provider: IntegrationProvider; name: string; available: boolean; integration: Integration | null }
+/** available: sign-in is set up on this server. token: can also connect by pasting an access token (HubSpot). */
+export type IntegrationCard = { provider: IntegrationProvider; name: string; available: boolean; token?: boolean; integration: Integration | null }
 
 export type SyncActivity = {
   id: string
@@ -589,6 +590,8 @@ export const api = {
   integrations: (clientId: string) => request<IntegrationCard[]>(`/api/integrations?client_id=${encodeURIComponent(clientId)}`),
   connectIntegration: (provider: IntegrationProvider, clientId: string) =>
     request<{ url: string }>(`/api/integrations/${provider}/connect`, { method: 'POST', body: JSON.stringify({ client_id: clientId }) }),
+  connectHubSpotToken: (clientId: string, token: string) =>
+    request<Integration>('/api/integrations/hubspot/token', { method: 'POST', body: JSON.stringify({ client_id: clientId, token }) }),
   integrationOptions: <T,>(id: string, params: { spreadsheet?: string; tab?: string } = {}) =>
     request<T>(`/api/integrations/${id}/options?${new URLSearchParams(Object.entries(params).filter(([, v]) => v) as [string, string][])}`),
   updateIntegration: (id: string, settings: Record<string, unknown>) => request<Integration>(`/api/integrations/${id}`, { method: 'PUT', body: JSON.stringify(settings) }),

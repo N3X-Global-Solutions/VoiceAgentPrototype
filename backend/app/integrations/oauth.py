@@ -11,6 +11,9 @@ Security:
   is sent there, so only real Zoho domains are accepted.
 - Calendly and Salesforce require PKCE. The code verifier is derived from the nonce cookie with the
   server's signing key, so it is never sent to the browser and needs no server-side storage.
+- HubSpot can also be connected with a private app access token the client pastes (no sign-in). It is
+  stored like the other tokens, marked "static": it never expires and is never refreshed; when HubSpot
+  stops accepting it, the client pastes a new one.
 - Salesforce says which server the org lives on (instance_url). Our access token is sent there, so
   only real Salesforce domains are accepted.
 """
@@ -424,6 +427,11 @@ async def access_token(db: Session, integration: Integration, *, force: bool = F
     """A valid access token, refreshed when needed. Raises ReconnectNeeded if the grant is gone.
     force: the current token was just rejected (401), so get another one."""
     stored = crypto.decrypt(integration.secrets)
+    if stored.get("static"):  # a pasted access token: nothing to refresh
+        if force or not stored.get("access_token"):
+            name = PROVIDERS[integration.provider]["name"]
+            raise ReconnectNeeded(f"{name} stopped accepting the access token (the private app was deleted, or its token was rotated). Paste a new token.")
+        return stored["access_token"]
     if not force and _usable(stored):
         return stored["access_token"]
     rejected = stored.get("access_token") if force else None
