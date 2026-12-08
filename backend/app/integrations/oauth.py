@@ -94,6 +94,13 @@ PROVIDERS: dict[str, dict] = {
         # (api)" and "Perform requests at any time (refresh_token, offline_access)".
         "scopes": ["api", "refresh_token"],
     },
+    "bitrix24": {
+        "name": "Bitrix24",
+        "app": "bitrix24",
+        # No OAuth app: each client pastes an inbound webhook URL from its own Bitrix24
+        # (app.integrations.bitrix24). Nothing here is used for it.
+        "scopes": [],
+    },
     "slack": {
         "name": "Slack",
         "app": "slack",
@@ -170,6 +177,8 @@ def app_credentials(app: str) -> tuple[str, str]:
 
 def available(provider: str) -> bool:
     """N3X's OAuth app for this provider is set up on the server."""
+    if provider == "bitrix24":
+        return False  # connected with the client's own webhook URL, never by signing in
     cid, secret = app_credentials(PROVIDERS[provider]["app"])
     if provider == "slack" and not config.SLACK_SIGNING_SECRET:
         return False  # buttons and /voicepilot can't be trusted without it

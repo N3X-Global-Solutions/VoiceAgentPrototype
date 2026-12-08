@@ -58,6 +58,8 @@ PUBLIC_API_PATHS = {
     "/api/integrations/slack/commands",
     "/api/integrations/slack/events",
 }
+# Public path prefixes. Bitrix24 outbound webhooks: checked by the application token the client pasted.
+PUBLIC_API_PREFIXES = ("/api/integrations/bitrix24/event/",)
 
 # The only routes a client login may call (method, path). Each one also checks ownership.
 # Anything not listed (usage & credits, creating/deleting clients, managing logins, the workspace
@@ -95,6 +97,7 @@ CLIENT_ROUTES: list[tuple[set[str], re.Pattern[str]]] = [
     ({"GET"}, re.compile(r"/api/integrations")),
     ({"POST"}, re.compile(r"/api/integrations/(zoho_crm|hubspot|salesforce|google_sheets|google_calendar|calendly|slack)/connect")),
     ({"POST"}, re.compile(r"/api/integrations/hubspot/token")),
+    ({"POST"}, re.compile(r"/api/integrations/bitrix24/webhook")),
     ({"PUT", "DELETE"}, re.compile(rf"/api/integrations/{_ID}")),
     ({"GET"}, re.compile(rf"/api/integrations/{_ID}/(options|activity)")),
     ({"POST"}, re.compile(rf"/api/integrations/{_ID}/(sync|test)")),
@@ -287,7 +290,7 @@ class AuthMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] == "http":
             path = scope["path"]
-            if path.startswith("/api/") and path not in PUBLIC_API_PATHS and scope["method"] != "OPTIONS":
+            if path.startswith("/api/") and path not in PUBLIC_API_PATHS and not path.startswith(PUBLIC_API_PREFIXES) and scope["method"] != "OPTIONS":
                 who = principal_from_token(Request(scope).cookies.get(COOKIE_NAME))
                 if who is None:
                     await JSONResponse({"detail": "Not signed in"}, status_code=401)(scope, receive, send)

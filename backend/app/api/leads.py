@@ -11,7 +11,7 @@ from sqlmodel import Session, select
 from app.api.deps import agent_or_404, call_out, client_or_404, line_or_404, require_provider_keys
 from app.core.db import CallSession, CampaignEntry, Integration, Lead, get_session
 from app.core.security import Principal, principal
-from app.integrations import salesforce
+from app.integrations import bitrix24, salesforce
 from app.outreach.leads import LEAD_STATUSES, field_key, mark_calling, normalize_phone, now
 from app.telephony.outbound import place_call
 
@@ -165,7 +165,11 @@ def get_lead(lead_id: str, who: Principal = Depends(principal), db: Session = De
 
 
 def _crm_url(db: Session, lead: Lead) -> str:
-    """The lead's page in its CRM, when the browser can't work it out itself (Salesforce: the org's address)."""
+    """The lead's page in its CRM, when the browser can't work it out itself (Salesforce: the org's
+    address; Bitrix24: the portal's)."""
+    if lead.external_id.startswith("bitrix24:"):
+        integration = db.exec(select(Integration).where(Integration.client_id == lead.client_id, Integration.provider == "bitrix24")).first()
+        return bitrix24.record_url(integration, lead)
     if not lead.external_id.startswith("salesforce:"):
         return ""
     integration = db.exec(select(Integration).where(Integration.client_id == lead.client_id, Integration.provider == "salesforce")).first()

@@ -29,10 +29,11 @@ export const SOURCE: Record<LeadSource, string> = {
   webhook: 'Webhook',
 }
 
-/** Where the lead came from, naming its CRM (Zoho, HubSpot or Salesforce) when it's from one. */
+/** Where the lead came from, naming its CRM (Zoho, HubSpot, Salesforce or Bitrix24) when it's from one. */
 export function sourceLabel(lead: { source: LeadSource; external_id: string }) {
   if (lead.external_id.startsWith('hubspot:')) return lead.source === 'crm' ? 'HubSpot' : `${SOURCE[lead.source] ?? lead.source} · in HubSpot`
   if (lead.external_id.startsWith('salesforce:')) return lead.source === 'crm' ? 'Salesforce' : `${SOURCE[lead.source] ?? lead.source} · in Salesforce`
+  if (lead.external_id.startsWith('bitrix24:')) return lead.source === 'crm' ? 'Bitrix24' : `${SOURCE[lead.source] ?? lead.source} · in Bitrix24`
   if (lead.external_id.startsWith('zoho:')) return 'Zoho CRM'
   return SOURCE[lead.source] ?? lead.source
 }
@@ -40,6 +41,7 @@ export function sourceLabel(lead: { source: LeadSource; external_id: string }) {
 /** The lead's record in its CRM, when we can link to it (Salesforce's comes from the server: it knows the org's address). */
 export function crmLink(lead: { external_id: string; crm_url?: string }): { label: string; url: string } | null {
   if (lead.crm_url && lead.external_id.startsWith('salesforce:')) return { label: 'Open in Salesforce', url: lead.crm_url }
+  if (lead.crm_url && lead.external_id.startsWith('bitrix24:')) return { label: 'Open in Bitrix24', url: lead.crm_url }
   const m = /^hubspot:(\d+):(\d+)$/.exec(lead.external_id)
   return m ? { label: 'Open in HubSpot', url: `https://app.hubspot.com/contacts/${m[1]}/record/0-1/${m[2]}` } : null
 }
