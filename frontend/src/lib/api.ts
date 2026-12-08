@@ -346,9 +346,9 @@ export type KnowledgeList = {
   limits: { prompt_chars: number; doc_chars: number; client_chars: number }
 }
 
-export type IntegrationProvider = 'zoho_crm' | 'hubspot' | 'salesforce' | 'google_sheets' | 'google_calendar' | 'calendly' | 'slack'
+export type IntegrationProvider = 'zoho_crm' | 'hubspot' | 'salesforce' | 'bitrix24' | 'google_sheets' | 'google_calendar' | 'calendly' | 'slack'
 
-/** A client's connection to Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar, Calendly or Slack. Tokens never reach the browser. */
+/** A client's connection to Zoho CRM, HubSpot, Salesforce, Bitrix24, Google Sheets, Google Calendar, Calendly or Slack. Tokens never reach the browser. */
 export type Integration = {
   id: string
   client_id: string
@@ -363,10 +363,11 @@ export type Integration = {
   last_error: string
   created_at: string
   updated_at: string
+  event_url?: string // Bitrix24: where its outbound webhook sends lead/deal changes
 }
 
-/** available: sign-in is set up on this server. token: can also connect by pasting an access token (HubSpot). */
-export type IntegrationCard = { provider: IntegrationProvider; name: string; available: boolean; token?: boolean; integration: Integration | null }
+/** available: sign-in is set up on this server. token: can also connect by pasting an access token (HubSpot). webhook: connects with the client's own inbound webhook URL (Bitrix24). */
+export type IntegrationCard = { provider: IntegrationProvider; name: string; available: boolean; token?: boolean; webhook?: boolean; integration: Integration | null }
 
 export type SyncActivity = {
   id: string
@@ -409,6 +410,21 @@ export type CalendarOptions = { calendars: { id: string; name: string; primary: 
 /** A Calendly event type; `problem` says why agents can't book it on a call (paid, required questions…). */
 export type CalendlyEventType = { uri: string; name: string; duration: number; scheduling_url: string; location: string; problem: string }
 export type CalendlyOptions = { event_types: CalendlyEventType[] }
+/** A Bitrix24 status or deal stage. */
+export type BitrixStatus = { value: string; label: string; semantics: string }
+/** A Bitrix24 lead or deal field (`writable`: captured details can be written into it). */
+export type BitrixField = { name: string; label: string; type: string; writable: boolean; multiple: boolean }
+/** What the Bitrix24 settings screen offers. `problems`: lookups Bitrix24 refused (users). */
+export type BitrixOptions = {
+  lead_statuses: BitrixStatus[]
+  pipelines: { id: string; name: string; stages: BitrixStatus[] }[]
+  lead_fields: BitrixField[]
+  deal_fields: BitrixField[]
+  users: { id: string; name: string }[]
+  portal: string
+  scopes: string[]
+  problems: string[]
+}
 /** What the Slack settings screen offers. `problems`: lookups Slack refused (people, user groups). */
 export type SlackOptions = {
   channels: { id: string; name: string; private: boolean; member: boolean }[]
@@ -600,6 +616,8 @@ export const api = {
     request<{ url: string }>(`/api/integrations/${provider}/connect`, { method: 'POST', body: JSON.stringify({ client_id: clientId }) }),
   connectHubSpotToken: (clientId: string, token: string) =>
     request<Integration>('/api/integrations/hubspot/token', { method: 'POST', body: JSON.stringify({ client_id: clientId, token }) }),
+  connectBitrix24: (clientId: string, url: string) =>
+    request<Integration>('/api/integrations/bitrix24/webhook', { method: 'POST', body: JSON.stringify({ client_id: clientId, url }) }),
   integrationOptions: <T,>(id: string, params: { spreadsheet?: string; tab?: string } = {}) =>
     request<T>(`/api/integrations/${id}/options?${new URLSearchParams(Object.entries(params).filter(([, v]) => v) as [string, string][])}`),
   updateIntegration: (id: string, settings: Record<string, unknown>) => request<Integration>(`/api/integrations/${id}`, { method: 'PUT', body: JSON.stringify(settings) }),

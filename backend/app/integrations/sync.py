@@ -1,7 +1,7 @@
 """The integrations background job (started in app.main), every TICK_SECS:
-- imports from each connected Zoho CRM, HubSpot, Salesforce and Google Sheet every SYNC_INTERVAL_SECS
-  (and HubSpot about 30 s after one of its webhooks says something changed);
-- runs due write-back jobs (call results to Zoho / HubSpot / Salesforce / the sheet) and Slack posts,
+- imports from each connected Zoho CRM, HubSpot, Salesforce, Bitrix24 and Google Sheet every
+  SYNC_INTERVAL_SECS (and HubSpot / Bitrix24 soon after one of their webhooks says something changed);
+- runs due write-back jobs (call results to Zoho / HubSpot / Salesforce / Bitrix24 / the sheet) and Slack posts,
   retrying failures a few times;
 - queues each Slack workspace's daily summary when its time comes.
 
@@ -17,25 +17,33 @@ from sqlmodel import Session, select
 
 from app.core import config
 from app.core.db import CallSession, Integration, Lead, SyncJob, engine
-from app.integrations import google, hubspot, salesforce, slack, zoho
+from app.integrations import bitrix24, google, hubspot, salesforce, slack, zoho
 from app.integrations.oauth import PROVIDERS, ReconnectNeeded
 from app.outreach.leads import aware, display_name, now
 
 TICK_SECS = 20
 RETRY_DELAYS = (60, 300, 1800)  # then the job is marked failed
-IMPORTERS = {"zoho_crm": zoho.import_leads, "hubspot": hubspot.import_contacts, "salesforce": salesforce.import_leads, "google_sheets": google.import_rows}
+IMPORTERS = {
+    "zoho_crm": zoho.import_leads,
+    "hubspot": hubspot.import_contacts,
+    "salesforce": salesforce.import_leads,
+    "bitrix24": bitrix24.import_records,
+    "google_sheets": google.import_rows,
+}
 # CRMs that also take leads from nowhere else (inbound callers, leads added here), if the client lets them.
-ADDS_OTHER_LEADS = ("hubspot", "salesforce")
+ADDS_OTHER_LEADS = ("hubspot", "salesforce", "bitrix24")
 
 
 def _destination(lead: Lead) -> str:
-    """Where the lead's call results go: its CRM or sheet, or "" (maybe HubSpot or Salesforce, see below)."""
+    """Where the lead's call results go: its CRM or sheet, or "" (maybe HubSpot, Salesforce or Bitrix24, see below)."""
     if lead.external_id.startswith("zoho:"):
         return "zoho_crm"
     if lead.external_id.startswith("hubspot:"):
         return "hubspot"
     if lead.external_id.startswith("salesforce:"):
         return "salesforce"
+    if lead.external_id.startswith("bitrix24:"):
+        return "bitrix24"
     if lead.source == "sheets":
         return "google_sheets"
     return ""
@@ -43,8 +51,8 @@ def _destination(lead: Lead) -> str:
 
 def enqueue_write_back(db: Session, lead: Lead, call_id: str, kind: str) -> None:
     """Queue the call result for the lead's CRM or sheet (if the client has one connected). Leads
-    from nowhere else (inbound callers, leads added here) go to HubSpot or Salesforce if the client
-    lets it add them (the one connected first, if both are). The caller commits."""
+    from nowhere else (inbound callers, leads added here) go to HubSpot, Salesforce or Bitrix24 if
+    the client lets it add them (the one connected first, if several are). The caller commits."""
     provider = _destination(lead)
     other = not provider and not lead.external_id and lead.source not in ("crm", "sheets")
     if other and kind != "call_result":
@@ -119,6 +127,8 @@ async def run_job(db: Session, job: SyncJob) -> None:
             message = await hubspot.write_back(db, integration, lead, call, job.kind, progress)
         elif integration.provider == "salesforce":
             message = await salesforce.write_back(db, integration, lead, call, job.kind, progress)
+        elif integration.provider == "bitrix24":
+            message = await bitrix24.write_back(db, integration, lead, call, job.kind, progress)
         else:
             writer = zoho.write_back if integration.provider == "zoho_crm" else google.write_back_row
             message = await writer(db, integration, lead, call, job.kind)
@@ -149,7 +159,7 @@ async def tick() -> None:
     with Session(engine) as db:
         for integration in db.exec(select(Integration).where(Integration.status == "connected", Integration.provider.in_(tuple(IMPORTERS)))).all():
             last = aware(integration.last_sync_at)
-            if last is None or (stamp - last).total_seconds() >= config.SYNC_INTERVAL_SECS or hubspot.sync_due(integration, stamp):
+            if last is None or (stamp - last).total_seconds() >= config.SYNC_INTERVAL_SECS or hubspot.sync_due(integration, stamp) or bitrix24.sync_due(integration, stamp):
                 try:
                     await sync_now(db, integration)
                 except Exception as e:

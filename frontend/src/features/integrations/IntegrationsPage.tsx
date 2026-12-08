@@ -5,6 +5,8 @@ import { Badge, EmptyState, PageHead, Spinner } from '@/components/ui'
 import { api, type Client, type Integration, type IntegrationCard, type IntegrationProvider } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
 import { ActivityModal } from './ActivityModal'
+import { BitrixConnectModal } from './BitrixConnectModal'
+import { BitrixSettingsModal } from './BitrixSettingsModal'
 import { CalendarSettingsModal } from './CalendarSettingsModal'
 import { CalendlySettingsModal } from './CalendlySettingsModal'
 import { HubSpotSettingsModal } from './HubSpotSettingsModal'
@@ -16,7 +18,7 @@ import { ZohoSettingsModal } from './ZohoSettingsModal'
 
 type Key = IntegrationProvider
 
-// Official logos, in frontend/public/brands (Google, Zoho, Calendly, HubSpot, Salesforce, Slack marks).
+// Logos in frontend/public/brands: official Google, Zoho, Calendly, HubSpot, Salesforce and Slack marks; a simple Bitrix24-blue "24" mark.
 const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: string; what: string; does: [string, string] }> = {
   zoho_crm: {
     name: 'Zoho CRM',
@@ -39,6 +41,13 @@ const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: str
     kind: 'CRM',
     what: 'Bring in Salesforce leads and log every call as an activity.',
     does: ['New leads, or one campaign’s members, arrive on your Leads page within minutes', 'Calls, Lead Status and follow-up tasks go back to Salesforce'],
+  },
+  bitrix24: {
+    name: 'Bitrix24',
+    logo: '/brands/bitrix24.svg',
+    kind: 'CRM',
+    what: 'Bring in Bitrix24 leads or deals and log every call on the record.',
+    does: ['New leads, or deals in one pipeline, arrive on your Leads page within minutes', 'Status or stage, a timeline comment, the call log and follow-ups go back to Bitrix24'],
   },
   google_sheets: {
     name: 'Google Sheets',
@@ -71,7 +80,7 @@ const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: str
 }
 
 const GROUPS: { title: string; text: string; items: Key[] }[] = [
-  { title: 'CRM', text: 'Bring your leads in and keep your CRM up to date after every call.', items: ['zoho_crm', 'hubspot', 'salesforce'] },
+  { title: 'CRM', text: 'Bring your leads in and keep your CRM up to date after every call.', items: ['zoho_crm', 'hubspot', 'salesforce', 'bitrix24'] },
   { title: 'Sheets and scheduling', text: 'Use a sheet as your lead list, and let agents book meetings during calls.', items: ['google_sheets', 'google_calendar', 'calendly'] },
   { title: 'Team chat', text: 'Keep your team in the loop on every call, and follow up without leaving Slack.', items: ['slack'] },
 ]
@@ -110,6 +119,10 @@ function facts(i: Integration): { rows: [string, string][]; setup?: string } {
     if (s.source === 'list' && !s.list_id) return { rows, setup: 'Choose the HubSpot list to import in Settings.' }
     rows.push(['Imports', s.source === 'list' ? `List: ${String(s.list_name || s.list_id)}` : 'All contacts'])
   }
+  if (i.provider === 'bitrix24') {
+    rows.push(['Connection', `Inbound webhook${s.user_name ? ` · ${String(s.user_name)}` : ''}`])
+    rows.push(['Imports', s.source === 'deals' ? `Deals: ${String(s.category_name || 'General')}` : 'Leads'])
+  }
   if (i.provider === 'salesforce') {
     if (s.source === 'campaign' && !s.campaign_id) return { rows, setup: 'Choose the Salesforce campaign to import in Settings.' }
     rows.push(['Imports', s.source === 'campaign' ? `Campaign: ${String(s.campaign_name || s.campaign_id)}` : 'All open leads'])
@@ -138,7 +151,7 @@ const scopeEffects = (scopes: string[]): string => {
   return parts.join(', ') || 'some features'
 }
 
-/** Client portal: connect Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar, Calendly and Slack. */
+/** Client portal: connect Zoho CRM, HubSpot, Salesforce, Bitrix24, Google Sheets, Google Calendar, Calendly and Slack. */
 export function IntegrationsPage({ clients, notice, navigate }: { clients: Client[]; notice?: { ok: boolean; text: string }; navigate: Navigate }) {
   const client = clients[0] // client logins only: their own client
   const [cards, setCards] = useState<IntegrationCard[] | null>(null)
@@ -146,6 +159,7 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
   const [busy, setBusy] = useState('')
   const [open, setOpen] = useState<{ kind: 'settings' | 'activity'; integration: Integration } | null>(null)
   const [pasting, setPasting] = useState<'new' | 'renew' | null>(null) // HubSpot access token modal
+  const [bitrix, setBitrix] = useState<'new' | 'renew' | null>(null) // Bitrix24 webhook URL modal
   const [banner, setBanner] = useState(notice)
   const [tick, setTick] = useState(0)
   const reload = () => setTick((n) => n + 1)
@@ -201,7 +215,9 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
     const what =
       i.provider === 'slack'
         ? 'Disconnect Slack? VoicePilot is removed from your Slack workspace and stops posting there.'
-        : `Disconnect ${BRAND[i.provider].name}? Leads already imported stay; nothing more is imported or written back.${extra}`
+        : i.provider === 'bitrix24'
+          ? 'Disconnect Bitrix24? Leads already imported stay; nothing more is imported or written back.\n\nThe webhook keeps working until you also delete it in Bitrix24 (Developer resources → Integrations).'
+          : `Disconnect ${BRAND[i.provider].name}? Leads already imported stay; nothing more is imported or written back.${extra}`
     if (!confirm(what)) return
     setOpen(null)
     void run(`off-${i.id}`, () => api.disconnectIntegration(i.id))
@@ -262,6 +278,15 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
                 ))}
               </dl>
               {info.setup && <p className="int-note tone-amber">{info.setup}</p>}
+              {i?.provider === 'bitrix24' && missingScopes(i).includes('telephony') && (
+                <p className="int-note tone-amber">
+                  The webhook has no Telephony permission, so calls aren't added to the Bitrix24 call log. Tick it on the webhook in Bitrix24, then{' '}
+                  <button type="button" className="link-button" onClick={() => setBitrix('renew')}>
+                    paste the webhook again
+                  </button>
+                  .
+                </p>
+              )}
               {i?.provider === 'hubspot' && missingScopes(i).length > 0 && (
                 <p className="int-note tone-amber">
                   The private app is missing {missingScopes(i).join(', ')}, so {scopeEffects(missingScopes(i))} won't work. Tick them on its Scopes tab in HubSpot, then{' '}
@@ -290,6 +315,10 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
         <footer className={`int-foot${!soon && !i && data?.token ? ' stack' : ''}`}>
           {soon ? (
             <span className="muted small">We're adding this next.</span>
+          ) : !i && data?.webhook ? (
+            <button className="btn btn-primary" disabled={!!busy} onClick={() => setBitrix('new')}>
+              <Icon name="link" size={15} /> Connect with a webhook URL
+            </button>
           ) : !i && data?.token ? (
             <>
               {data.available && (
@@ -311,7 +340,11 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
             )
           ) : broken ? (
             <>
-              {data?.token && ((i.settings as Record<string, unknown>).auth === 'token' || !data.available) ? (
+              {data?.webhook ? (
+                <button className="btn btn-primary btn-sm" disabled={!!busy} onClick={() => setBitrix('renew')}>
+                  <Icon name="link" size={14} /> Paste a new webhook URL
+                </button>
+              ) : data?.token && ((i.settings as Record<string, unknown>).auth === 'token' || !data.available) ? (
                 <button className="btn btn-primary btn-sm" disabled={!!busy} onClick={() => setPasting('renew')}>
                   <Icon name="lock" size={14} /> Paste a new token
                 </button>
@@ -387,7 +420,7 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
         ))
       )}
 
-      {cards && cards.every((c) => !c.available && !c.token) && (
+      {cards && cards.every((c) => !c.available && !c.token && !c.webhook) && (
         <div className="card">
           <EmptyState icon="link" tone="gray" title="Integrations aren't set up on this server yet">
             Your administrator needs to add the Zoho, HubSpot, Salesforce, Google, Calendly and Slack app keys to the server first.
@@ -405,6 +438,29 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
             setBanner({ ok: true, text: 'hubspot' })
             reload()
           }}
+        />
+      )}
+      {bitrix && (
+        <BitrixConnectModal
+          clientId={client.id}
+          renewing={bitrix === 'renew'}
+          onClose={() => setBitrix(null)}
+          onConnected={() => {
+            setBitrix(null)
+            setOpen(null)
+            setBanner({ ok: true, text: 'bitrix24' })
+            reload()
+          }}
+        />
+      )}
+      {open?.kind === 'settings' && open.integration.provider === 'bitrix24' && (
+        <BitrixSettingsModal
+          integration={open.integration}
+          client={client}
+          onClose={() => setOpen(null)}
+          onSaved={reload}
+          onDisconnect={() => disconnect(open.integration)}
+          onNewWebhook={() => setBitrix('renew')}
         />
       )}
       {open?.kind === 'activity' && <ActivityModal integration={open.integration} onClose={() => setOpen(null)} />}

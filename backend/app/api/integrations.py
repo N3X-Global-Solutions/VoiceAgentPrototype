@@ -1,5 +1,5 @@
-"""Integrations: a client connects Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar,
-Calendly or Slack (app.integrations).
+"""Integrations: a client connects Zoho CRM, HubSpot, Salesforce, Bitrix24, Google Sheets, Google
+Calendar, Calendly or Slack (app.integrations).
 
 Connect -> the provider's sign-in -> /api/integrations/{zoho|hubspot|salesforce|google|calendly}/callback -> back
 to the Integrations page. The callback is public (the provider sends the browser there) and trusts
@@ -7,6 +7,10 @@ only the signed state plus the nonce cookie set by Connect.
 
 HubSpot also calls /api/integrations/hubspot/webhook when contacts change (if the HubSpot app has
 webhook subscriptions); it is public too and trusts only HubSpot's request signature.
+
+Bitrix24 is connected with the client's own inbound webhook URL (no sign-in), and may call
+/api/integrations/bitrix24/event/<integration id> when leads or deals change (a Bitrix24 outbound
+webhook the client creates); trusted only with the application token the client pasted.
 
 Slack calls /api/integrations/slack/{interactive|commands|events} (buttons on call summaries, the
 /voicepilot command, app removed); public, and trusted only with Slack's request signature.
@@ -29,7 +33,7 @@ from app.api.deps import client_or_404
 from app.core import crypto
 from app.core.db import Agent, CallSession, Integration, Lead, PhoneLine, SyncJob, get_session
 from app.core.security import Principal, principal
-from app.integrations import calendly, google, hubspot, oauth, salesforce, slack, zoho
+from app.integrations import bitrix24, calendly, google, hubspot, oauth, salesforce, slack, zoho
 from app.integrations.oauth import PROVIDERS, OAuthError, ReconnectNeeded
 from app.integrations.sync import sync_now
 from app.outreach.leads import OUTCOMES, display_name, now
@@ -49,6 +53,9 @@ def _integration_or_404(db: Session, integration_id: str, who: Principal) -> Int
 def integration_out(integration: Integration) -> dict:
     data = integration.model_dump(exclude={"secrets"})  # tokens never leave the server
     data["name"] = PROVIDERS[integration.provider]["name"]
+    if integration.provider == "bitrix24":
+        data["event_url"] = bitrix24.event_url(integration)
+        data["settings"] = {**(data.get("settings") or {}), "event_token_set": bool(crypto.decrypt(integration.secrets).get("event_token"))}
     return data
 
 
@@ -57,7 +64,7 @@ def list_integrations(client_id: str, who: Principal = Depends(principal), db: S
     client_or_404(db, who, client_id)
     connected = {i.provider: i for i in db.exec(select(Integration).where(Integration.client_id == client_id)).all()}
     return [
-        {"provider": p, "name": info["name"], "available": oauth.available(p), "token": p == "hubspot", "integration": integration_out(connected[p]) if p in connected else None}
+        {"provider": p, "name": info["name"], "available": oauth.available(p), "token": p == "hubspot", "webhook": p == "bitrix24", "integration": integration_out(connected[p]) if p in connected else None}
         for p, info in PROVIDERS.items()
     ]
 
@@ -75,6 +82,8 @@ def connect(provider: str, body: ConnectIn, request: Request, response: Response
     if provider not in PROVIDERS:
         raise HTTPException(404, "Unknown integration")
     client_or_404(db, who, body.client_id)
+    if provider == "bitrix24":
+        raise HTTPException(400, "Bitrix24 connects with an inbound webhook URL from your Bitrix24, not by signing in.")
     if not oauth.available(provider):
         raise HTTPException(400, f"{PROVIDERS[provider]['name']} isn't set up on this server yet. Ask your administrator.")
     nonce = oauth.new_nonce()
@@ -110,6 +119,12 @@ async def _save_connection(db: Session, client_id: str, provider: str, tokens: d
     previous_hub = (integration.settings or {}).get("hub_id") if integration else None
     previous_org = (integration.settings or {}).get("org_id") if integration else None
     previous_team = (integration.settings or {}).get("team_id") if integration else None
+    previous_portal = (integration.settings or {}).get("portal") if integration else None
+    if integration is not None and provider == "bitrix24":
+        # A new webhook replaces the old one; the instant-import token stays for the same portal.
+        kept = crypto.decrypt(integration.secrets).get("event_token") if previous_portal == settings.get("portal") else None
+        integration.secrets = crypto.encrypt({"event_token": kept} if kept else {})
+        integration.status = "connected"
     if integration is not None and provider == "slack":
         integration.secrets = crypto.encrypt({})  # a new install's token replaces the old one
         integration.status = "connected"
@@ -128,6 +143,7 @@ async def _save_connection(db: Session, client_id: str, provider: str, tokens: d
         (provider == "hubspot" and previous_hub != settings.get("hub_id"))
         or (provider == "salesforce" and previous_org != settings.get("org_id"))
         or (provider == "slack" and previous_team != settings.get("team_id"))
+        or (provider == "bitrix24" and previous_portal != settings.get("portal"))
     ):
         # Another HubSpot account or Salesforce org: start afresh (its records and lists are different).
         reconnect = False
@@ -140,6 +156,9 @@ async def _save_connection(db: Session, client_id: str, provider: str, tokens: d
     try:  # fill in the account name and sensible defaults
         if provider == "slack" and not reconnect:
             integration.settings = {**slack.default_settings(), **integration.settings}
+        elif provider == "bitrix24" and not reconnect:
+            defaults = bitrix24.default_settings(await bitrix24.statuses(integration, "STATUS"), await bitrix24.pipelines(integration))
+            integration.settings = {**defaults, **integration.settings}
         elif provider == "zoho_crm":
             integration.account = await zoho.org_name(db, integration)
             if not reconnect:
@@ -221,6 +240,27 @@ async def connect_hubspot_token(body: HubSpotTokenIn, who: Principal = Depends(p
         logger.warning(f"Couldn't reach HubSpot to check a token: {e!r}")
         raise HTTPException(502, "Couldn't reach HubSpot just now. Try again in a minute.")
     integration = await _save_connection(db, body.client_id, "hubspot", {"access_token": token, "static": True}, info["settings"], info["account"])
+    return integration_out(integration)
+
+
+class BitrixWebhookIn(BaseModel):
+    client_id: str
+    url: str = Field(min_length=20, max_length=400)
+
+
+@router.post("/api/integrations/bitrix24/webhook")
+async def connect_bitrix24(body: BitrixWebhookIn, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """Connect Bitrix24 with the inbound webhook URL the client created in its own Bitrix24. The URL
+    is checked (reachable, accepted, CRM permission) before anything is saved."""
+    client_or_404(db, who, body.client_id)
+    try:
+        info = await bitrix24.check_webhook(body.url)
+    except bitrix24.BitrixError as e:
+        raise HTTPException(422, str(e)) from e
+    except httpx.HTTPError as e:
+        logger.warning(f"Couldn't reach Bitrix24 to check a webhook: {e!r}")
+        raise HTTPException(502, "Couldn't reach your Bitrix24 just now. Try again in a minute.") from e
+    integration = await _save_connection(db, body.client_id, "bitrix24", {"webhook": info["base"]}, info["settings"], info["account"])
     return integration_out(integration)
 
 
@@ -324,6 +364,45 @@ class CalendlySettings(BaseModel):
     agent_ids: list[str] = Field(default_factory=list)
 
 
+class BitrixSettings(BaseModel):
+    source: Literal["leads", "deals"] = "leads"
+    category_id: str = Field(default="0", max_length=12)
+    new_statuses: list[str] = Field(default_factory=list, max_length=50)
+    new_stages: list[str] = Field(default_factory=list, max_length=50)
+    recent_days: int = Field(default=0, ge=0, le=30)
+    extra_fields: list[str] = Field(default_factory=list, max_length=bitrix24.MAX_EXTRA_FIELDS)
+    status_map: dict[str, str] = Field(default_factory=dict)
+    stage_map: dict[str, str] = Field(default_factory=dict)
+    field_map: dict[str, dict[str, str]] = Field(default_factory=dict)  # "lead" | "deal" -> {capture: field}
+    add_comment: bool = True
+    log_calls: bool = True
+    attach_transcript: bool = True
+    call_user_id: str = Field(default="", max_length=12)
+    task_outcomes: list[str] = Field(default_factory=list)
+    task_responsible: str = Field(default="", max_length=12)
+    create_deal: bool = False
+    deal_category: str = Field(default="0", max_length=12)
+    deal_stage: str = Field(default="", max_length=60)
+    add_other_leads: bool = True
+    event_token: str = Field(default="", max_length=200)  # "" = keep the saved one
+    clear_event_token: bool = False
+
+    @field_validator("status_map", "stage_map")
+    @classmethod
+    def _outcomes(cls, v: dict[str, str]) -> dict[str, str]:
+        return {k: s for k, s in v.items() if k in (*OUTCOMES, "unreachable") and s}
+
+    @field_validator("task_outcomes")
+    @classmethod
+    def _task_outcomes(cls, v: list[str]) -> list[str]:
+        return [k for k in OUTCOMES if k in v]
+
+    @field_validator("call_user_id", "task_responsible", "category_id", "deal_category")
+    @classmethod
+    def _ids(cls, v: str) -> str:
+        return v if v.isdigit() else ""
+
+
 class SlackSettings(BaseModel):
     channel: str = Field(default="", max_length=30)
     post_answered: bool = True
@@ -410,7 +489,7 @@ def _provider_errors(db: Session, integration: Integration):
         db.add(integration)
         db.commit()
         raise HTTPException(409, str(e)) from e
-    except (zoho.ZohoError, google.GoogleError, calendly.CalendlyError, hubspot.HubSpotError, salesforce.SalesforceError, slack.SlackError, slack.SlackRefused) as e:
+    except (zoho.ZohoError, google.GoogleError, calendly.CalendlyError, hubspot.HubSpotError, salesforce.SalesforceError, bitrix24.BitrixError, bitrix24.RecordGone, slack.SlackError, slack.SlackRefused) as e:
         raise HTTPException(422, str(e)) from e
     except httpx.HTTPError as e:
         logger.warning(f"{integration.provider} lookup failed: {e!r}")
@@ -434,6 +513,8 @@ async def update_settings(integration_id: str, body: dict, who: Principal = Depe
         new = await _salesforce_settings(db, integration, SalesforceSettings.model_validate(body))
     elif integration.provider == "slack":
         new = await _slack_settings(db, integration, SlackSettings.model_validate(body))
+    elif integration.provider == "bitrix24":
+        new = await _bitrix_settings(db, integration, BitrixSettings.model_validate(body))
     elif integration.provider == "google_sheets":
         parsed = SheetsSettings.model_validate(body)
         sid = google.spreadsheet_id(parsed.spreadsheet)
@@ -550,6 +631,84 @@ async def _salesforce_settings(db: Session, integration: Integration, parsed: Sa
     if new["extra_fields"] != current.get("extra_fields", []):
         new["hidden_fields"] = {}  # look again at which fields can be read
     return new
+
+
+async def _bitrix_settings(db: Session, integration: Integration, parsed: BitrixSettings) -> dict:
+    """Check the Bitrix24 settings against the portal (statuses, pipeline stages, fields) and work
+    out what else changes: another source or pipeline starts the import afresh."""
+    current = integration.settings or {}
+    with _provider_errors(db, integration):
+        lead_statuses = {st["value"] for st in await bitrix24.statuses(integration, "STATUS")}
+        lines = {p["id"]: p for p in await bitrix24.pipelines(integration)}
+        lead_fields = {f["name"]: f for f in await bitrix24.fields(integration, "lead")}
+        deal_fields = {f["name"]: f for f in await bitrix24.fields(integration, "deal")} if parsed.source == "deals" or parsed.create_deal else {}
+    new = parsed.model_dump(exclude={"event_token", "clear_event_token"})
+    new["status_map"] = {k: v for k, v in parsed.status_map.items() if v in lead_statuses}
+    new["new_statuses"] = [st for st in parsed.new_statuses if st in lead_statuses]
+    if parsed.source == "deals":
+        line = lines.get(parsed.category_id or "0")
+        if line is None:
+            raise HTTPException(422, "Choose the deal pipeline whose deals get called.")
+        stages = {st["value"] for st in line["stages"]}
+        new["category_name"] = line["name"]
+        new["new_stages"] = [st for st in parsed.new_stages if st in stages]
+        new["stage_map"] = {k: v for k, v in parsed.stage_map.items() if v in stages}
+        if not new["new_stages"]:
+            raise HTTPException(422, "Choose at least one deal stage that means “call this deal”.")
+    else:
+        new["category_id"], new["category_name"], new["new_stages"], new["stage_map"] = current.get("category_id", "0"), "", current.get("new_stages", []), {}
+        if not new["new_statuses"]:
+            raise HTTPException(422, "Choose at least one lead status that means “call this lead”.")
+    readable = lead_fields if parsed.source == "leads" else deal_fields
+    new["extra_fields"] = [f for f in parsed.extra_fields if f in readable]
+    field_map: dict[str, dict[str, str]] = {}
+    types: dict[str, str] = {}
+    for entity, known in (("lead", lead_fields), ("deal", deal_fields)):
+        chosen = {k: v for k, v in (parsed.field_map.get(entity) or {}).items() if v in known and known[v]["writable"]}
+        if chosen:
+            field_map[entity] = chosen
+            types.update({v: known[v]["type"] for v in chosen.values()})
+    new["field_map"], new["field_types"] = field_map, types
+    if parsed.create_deal:
+        line = lines.get(parsed.deal_category or "0")
+        if line is None or not any(st["value"] == parsed.deal_stage for st in line["stages"]):
+            raise HTTPException(422, "Choose the pipeline and stage for new deals.")
+    if (parsed.source, new["category_id"]) != (current.get("source", "leads"), current.get("category_id", "0")):
+        integration.sync_cursor = ""  # another source: read it from the start
+        integration.last_sync_at = None
+    elif new["extra_fields"] != current.get("extra_fields", []):
+        integration.sync_cursor = ""  # fetch the newly chosen fields for every record
+    if parsed.event_token.strip() or parsed.clear_event_token:
+        stored = crypto.decrypt(integration.secrets)
+        if parsed.clear_event_token:
+            stored.pop("event_token", None)
+        else:
+            stored["event_token"] = parsed.event_token.strip()
+        integration.secrets = crypto.encrypt(stored)
+    return new
+
+
+@router.post("/api/integrations/bitrix24/event/{integration_id}")
+async def bitrix24_event(integration_id: str, request: Request, db: Session = Depends(get_session)):
+    """A Bitrix24 outbound webhook (the client's own) says a lead or deal was added or changed. The
+    request must carry the application token the client pasted in VoicePilot; the import then runs
+    within about 20 seconds."""
+    raw = await request.body()
+    if "json" in request.headers.get("content-type", ""):
+        try:
+            data = json.loads(raw or b"{}")
+        except ValueError:
+            data = {}
+        token = str(((data.get("auth") or {}) if isinstance(data, dict) else {}).get("application_token", ""))
+    else:
+        token = _form(raw).get("auth[application_token]", "")
+    integration = db.get(Integration, integration_id)
+    if integration is None or integration.provider != "bitrix24" or not bitrix24.valid_event(integration, token):
+        raise HTTPException(401, "Unknown webhook or wrong application token")
+    if integration.status == "connected":
+        bitrix24.sync_soon(db, integration)
+        db.commit()
+    return {"ok": True}
 
 
 async def _slack_settings(db: Session, integration: Integration, parsed: SlackSettings) -> dict:
@@ -729,6 +888,8 @@ async def options(integration_id: str, spreadsheet: str = "", tab: str = "", who
             return {"event_types": await calendly.event_types(db, integration)}
         if integration.provider == "slack":
             return await slack.options(db, integration)
+        if integration.provider == "bitrix24":
+            return await bitrix24.options(integration)
         sid = google.spreadsheet_id(spreadsheet) if spreadsheet else integration.settings.get("spreadsheet_id")
         if not sid:
             return {"title": "", "tabs": [], "tab": "", "headers": []}
