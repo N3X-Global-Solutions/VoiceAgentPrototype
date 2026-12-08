@@ -223,11 +223,13 @@ export function OutgoingModal({
             return (
               <label key={e.id} className={`event-option${on ? ' on' : ''}`}>
                 <input type="checkbox" checked={on} onChange={(x) => set('events', x.target.checked ? [...value.events, e.id] : value.events.filter((id) => id !== e.id))} />
-                <span>
-                  <span className="event-title">
-                    {e.label} <code>{e.id}</code>
-                  </span>
-                  <span className="field-hint">{e.description}</span>
+                <span className="event-check" aria-hidden="true">
+                  <Icon name="check" size={12} />
+                </span>
+                <span className="event-text">
+                  <span className="event-title">{e.label}</span>
+                  <code className="event-id">{e.id}</code>
+                  <span className="event-desc">{e.description}</span>
                 </span>
               </label>
             )

@@ -1035,22 +1035,32 @@
   min-width: 0;
 }
 
-.mini-log summary {
+.section-body .mini-log summary {
+  width: auto; /* not fit-content like other summaries: the row's text is cut with … instead */
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.mini-log details[open] summary {
+.section-body .mini-log details[open] summary {
   white-space: normal;
 }
 
 .inline-alert.ok {
+  flex-wrap: nowrap;
+  align-items: flex-start;
   background: var(--green-soft);
   color: var(--green-text);
 }
 
-/* Outgoing webhook events */
+.inline-alert.ok > .icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+/* Outgoing webhook events: a card per event with its own check box (the native one is hidden,
+   like .chip-toggle, so the global input styles don't stretch it) */
 .event-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1058,13 +1068,20 @@
 }
 
 .event-option {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 10px 12px;
+  min-width: 0;
+  padding: 11px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
+  background: var(--surface);
   cursor: pointer;
+  user-select: none;
+  transition:
+    background 0.15s,
+    border-color 0.15s;
 }
 
 .event-option:hover {
@@ -1076,28 +1093,65 @@
   background: var(--brand-soft);
 }
 
-.event-option input {
-  margin-top: 3px;
-  accent-color: var(--brand);
-  flex-shrink: 0;
+.event-option:focus-within {
+  box-shadow: 0 0 0 3px var(--ring);
 }
 
-.event-option > span {
+.event-option input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.event-check {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  color: transparent;
+  transition:
+    background 0.15s,
+    border-color 0.15s;
+}
+
+.event-option.on .event-check {
+  border-color: var(--brand);
+  background: var(--brand);
+  color: var(--brand-fg);
+}
+
+.event-text {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
 }
 
 .event-title {
   font-size: 13px;
   font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
 }
 
-.event-title code {
-  margin-left: 4px;
+.event-id {
+  font-family: var(--mono);
   font-size: 11px;
-  font-weight: 500;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.event-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.45;
   color: var(--muted);
 }
 
