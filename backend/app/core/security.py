@@ -59,7 +59,9 @@ PUBLIC_API_PATHS = {
     "/api/integrations/slack/events",
 }
 # Public path prefixes. Bitrix24 outbound webhooks: checked by the application token the client pasted.
-PUBLIC_API_PREFIXES = ("/api/integrations/bitrix24/event/",)
+# Incoming webhooks (/api/hooks/<token>): leads from the client's other apps, trusted only with the
+# secret token in the URL (app.integrations.webhooks).
+PUBLIC_API_PREFIXES = ("/api/integrations/bitrix24/event/", "/api/hooks/")
 
 # The only routes a client login may call (method, path). Each one also checks ownership.
 # Anything not listed (usage & credits, creating/deleting clients, managing logins, the workspace
@@ -101,6 +103,17 @@ CLIENT_ROUTES: list[tuple[set[str], re.Pattern[str]]] = [
     ({"PUT", "DELETE"}, re.compile(rf"/api/integrations/{_ID}")),
     ({"GET"}, re.compile(rf"/api/integrations/{_ID}/(options|activity)")),
     ({"POST"}, re.compile(rf"/api/integrations/{_ID}/(sync|test)")),
+    # Custom tools and webhooks (Integrations page).
+    ({"GET", "POST"}, re.compile(rf"/api/clients/{_ID}/tools")),
+    ({"POST"}, re.compile(rf"/api/clients/{_ID}/tools/test")),
+    ({"PUT", "DELETE"}, re.compile(rf"/api/tools/{_ID}")),
+    ({"GET"}, re.compile(rf"/api/clients/{_ID}/webhooks")),
+    ({"POST"}, re.compile(rf"/api/clients/{_ID}/webhooks/(incoming|outgoing)")),
+    ({"PUT", "DELETE"}, re.compile(rf"/api/webhooks/(incoming|outgoing)/{_ID}")),
+    ({"POST"}, re.compile(rf"/api/webhooks/incoming/{_ID}/rotate")),
+    ({"POST"}, re.compile(rf"/api/webhooks/outgoing/{_ID}/(secret|rotate|test)")),
+    ({"GET"}, re.compile(rf"/api/webhooks/outgoing/{_ID}/deliveries")),
+    ({"POST"}, re.compile(rf"/api/webhook-deliveries/{_ID}/resend")),
 ]
 
 

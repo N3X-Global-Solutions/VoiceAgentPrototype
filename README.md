@@ -80,7 +80,7 @@ Every call also gets:
 
 URLs that clients enter (tool URLs, knowledge-base pages) must be public: requests to this server, localhost or private networks are refused (`app/core/netguard.py`; set `ALLOW_PRIVATE_TOOL_URLS=true` only for local development).
 
-### Integrations: Zoho CRM, HubSpot, Salesforce, Bitrix24, Google Sheets, Google Calendar, Calendly, Slack (client portal)
+### Integrations: Zoho CRM, HubSpot, Salesforce, Bitrix24, Google Sheets, Google Calendar, Calendly, Slack, custom tools and webhooks (client portal)
 
 Clients connect their own accounts on **Integrations** (sidebar → Connect). N3X registers one OAuth app per provider; set its keys in `.env` (`ZOHO_CLIENT_ID/SECRET`, `HUBSPOT_CLIENT_ID/SECRET`, `SALESFORCE_CLIENT_ID/SECRET`, `GOOGLE_CLIENT_ID/SECRET`, `CALENDLY_CLIENT_ID/SECRET`, `OAUTH_REDIRECT_BASE`, see `.env.example`) and register the redirect URLs listed there. A provider without keys shows "Not set up on this server yet".
 
@@ -138,6 +138,81 @@ Slack setup: create the app from `deploy/slack-app-manifest.yml` (api.slack.com/
 
 Calendly caveats: the app must have the scopes `users:read`, `event_types:read` and `scheduled_events:write` ticked in Calendly's developer portal. Calendly recommends a separate **Production** app for real customers (a Sandbox app is for development). Calendly limits API bookings per Calendly user: 5 a day on the Free plan, 100 a day on paid plans.
 
+### Custom tools and webhooks (client portal: Integrations → Any other app)
+
+For apps without a card, two more cards connect almost anything. Neither needs keys on the server.
+
+**Custom tools** let agents call the client's own APIs during a call, e.g. an order's status or a booking.
+- **What a client sets.**
+  - Name, snake_case and unique per client. The built-in names `end_call`, `search_knowledge_base`, `check_availability` and `book_appointment` are taken.
+  - A description: the agent reads it to decide when to use the tool.
+  - The method and URL.
+  - The details the agent collects: name, type (text, number, whole number, yes/no), description, required, allowed values.
+  - Headers. **Locked** headers are stored encrypted and never sent back to the browser.
+  - A timeout of 1–30 s (default 8), and a sentence to say while the tool runs.
+  - On/off, and which agents may use it: all of them, including later ones, or the ones ticked.
+  - At most 50 tools per client.
+- **Building the request.**
+  - The URL can hold `{{detail}}` and the call's variables (`{{phone}}`, `{{name}}`, `{{first_name}}`, `{{email}}`, imported columns, `{{x|fallback}}`). These are URL-encoded.
+  - Other details go in a JSON body for POST/PUT/PATCH, otherwise in the query.
+  - VoicePilot adds the headers `X-VoicePilot-Call-Id` and `X-VoicePilot-Agent-Id`.
+  - Redirects are not followed.
+  - A missing required detail is never sent: the agent is told to ask the caller for it.
+- **What the agent gets back.**
+  - The answer is read up to 256 KB, and the first 4,000 characters go to the agent.
+  - On a timeout or an error status, the agent is told the service didn't work, so it can say so.
+  - Each use is noted in the call's events.
+  - The card shows the last error.
+- **Try it** in the tool's editor sends one real request with sample details. Call variables use test values.
+- **Moved from the agent page.** Tools used to sit on each agent's Tools tab. That tab is gone, and any tools agents had are moved here automatically at startup (`migrate_agent_tools`). The same tool on several agents becomes one tool for those agents, and header values that look like keys or tokens are encrypted.
+- The agents list shows each agent's tools as a badge.
+- Integrations is a client page, so an admin manages a client's tools through the API (`/api/clients/<id>/tools`) or the client's login.
+
+**Webhooks: leads in.**
+- Each incoming webhook has a private URL, `POST https://<server>/api/hooks/whin_<token>`, for website forms, Zapier, Make, n8n, ad platforms or the client's own software.
+  - The token is the only secret. It is stored hashed (for lookup) and encrypted (to show again).
+  - "Make a new URL" stops the old one.
+  - A `GET` on the URL answers `{"ok": true}`, for apps that check a URL first.
+- **What a request can carry.**
+  - One lead as a JSON object, a list, or `{"leads": [...]}` with up to 100 leads.
+  - Form posts (urlencoded or multipart) also work.
+  - At most 1 MB a request, and 120 requests a minute per URL.
+- **How fields are read.**
+  - A phone number is required. Indian numbers can leave out +91.
+  - The name, first and last name, and email are also read.
+  - Common field names are recognised (`mobile`, `phone_number`, `full_name`, `email_address`, …). For anything else, the client sets **Field matching**, with dotted paths for nested JSON (`contact.phone`).
+  - Up to 40 other values become lead fields and `{{variables}}`.
+- **New and known numbers.**
+  - A number that is already a lead is updated (its status and call history are kept) or skipped, as the client chooses.
+  - New leads get source `webhook`, so always-on campaigns call them.
+- **The answer.**
+  - `200` with `{ok, received, created, updated, skipped, leads}`.
+  - Errors: `404` unknown URL, `403` turned off, `413` too big, `422` unreadable body or no phone, `429` too many requests.
+- The editor shows the last 20 requests and the last body, and suggests field paths from it.
+
+**Webhooks: events out.**
+- VoicePilot sends what happens to the client's https URL.
+- **Events.**
+  - `call.completed`: an answered call, with summary, outcome, captured details and, optionally, the transcript.
+  - `call.missed`: no answer, busy, failed, or nobody spoke. It carries a reason and whether it is final.
+  - `appointment.booked`
+  - `campaign.started`, `campaign.paused`, `campaign.completed`
+  - Only calls on phone numbers send events; browser and chat tests don't.
+  - Each webhook can be limited to some agents. Campaign events follow the campaign's agent.
+- **Body.** `{"id": "evt_…", "type": "call.completed", "created_at": "…", "test": false, "data": {"call": {…, "agent": {…}, "url": "<link to the call>"}, "lead": {…}, "campaign": {…}}}`.
+- **Headers.** `X-VoicePilot-Event`, `X-VoicePilot-Event-Id`, `X-VoicePilot-Delivery`, `X-VoicePilot-Timestamp`, the client's own headers (locked values encrypted), and `X-VoicePilot-Signature: t=<unix time>,v1=<hex>`.
+- **Checking the signature.**
+  - `v1` is the HMAC-SHA256 of `<t>.<raw body>` with the webhook's signing secret (`whsec_…`).
+  - It is shown when the webhook is created, can be shown again, and can be rotated. The editor has Node and Python snippets that check it.
+  - Refuse timestamps older than 5 minutes.
+- **Delivery.**
+  - Each event is queued in the database (`WebhookDelivery`) and sent within seconds by a background worker, 8 at a time, with a 10-second timeout. Any 2xx counts as delivered.
+  - Timeouts, network errors, 408/425/429 and 5xx are retried after 1 min, 5 min, 30 min, 2 h and 6 h, then marked failed.
+  - Other 4xx answers and redirects fail at once.
+  - An event is never queued twice for the same webhook and call. A retry after a timeout can still arrive twice, so receivers should skip an `id` they have seen.
+- **The editor** sends a test event (marked `"test": true`, never retried) and lists the last 50 deliveries, each with its payload, the server's answer and a **Resend** button. Deliveries are kept 30 days.
+- URLs must be https and public. Plain http and private addresses are allowed only with `ALLOW_PRIVATE_TOOL_URLS=true`, for local development.
+
 ## 2. Credit guards (you have limited free credits)
 
 | Guard | Default | Where |
@@ -167,7 +242,7 @@ The script plays the caller. It generates three caller lines with Sarvam TTS and
 1. **Browser call** over WebRTC (the same path as the UI's "Start browser call").
 2. **Phone call** over the telephony WebSocket in Exotel's 8 kHz wire format. The script acts as the phone provider, so this tests the exact code path a real phone call uses, with no Twilio/Exotel account.
 
-It also runs a 2-turn **text chat**. The agent it creates has an HTTP tool (`check_order_status`, served by a mock inside the script) and `end_call`.
+It also runs a 2-turn **text chat**. The client it creates gets a custom tool (`check_order_status`, served by a mock inside the script on localhost, so start the backend with `ALLOW_PRIVATE_TOOL_URLS=true` for this test), and the agent has `end_call`.
 
 It prints per-turn latency, both server-measured and as heard by the caller (which includes Sarvam's end-of-speech wait), plus the transcript and cost. It finishes with PASS/FAIL checks:
 
@@ -276,7 +351,7 @@ Each call's avg / p50 / p95 / max latency, transcript, token/char/second usage a
 | Language / auto-detect | STT language and reply language (`auto` lets the caller choose) |
 | Voice / pace | Bulbul v4 Flash persona (222 voices, filtered by language) |
 | Temperature | Lower = more predictable |
-| Tools | `end_call` (agent can hang up) plus your own HTTP tools: name, description, URL, method, JSON-schema parameters, headers. The agent calls them mid-conversation and speaks the result |
+| Tools | `end_call` (agent can hang up), the knowledge base and calendar booking when set up, and the client's **custom tools** (Integrations → Custom tools, each with the agents that may use it). The agent calls them mid-conversation and speaks the result |
 | Limits | Max call length, silence nudge timeout, goodbye message |
 
 Saving an agent bumps its version. Each call records which version it used.

@@ -81,7 +81,7 @@ export function AgentWorkspace({
 
   const tabs: TabItem<AgentTab>[] = [
     // Which providers an agent runs on is the administrator's choice.
-    ...CONFIG_TABS.filter((t) => isAdmin || t.id !== 'providers').map((t) => (t.id === 'tools' ? { ...t, count: config.tools.length } : t)),
+    ...CONFIG_TABS.filter((t) => isAdmin || t.id !== 'providers'),
     { id: 'logs', label: 'Call logs', icon: 'history' },
   ]
 

@@ -255,6 +255,104 @@ class SyncJob(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_now)
 
 
+class CustomTool(SQLModel, table=True):
+    """One of the client's own APIs that agents can call during calls (Integrations → Custom tools),
+    e.g. "check an order's status". The client chooses which agents may use it
+    (app.integrations.custom_tools). Header values marked secret are encrypted (app.core.crypto)."""
+
+    __table_args__ = (UniqueConstraint("client_id", "name", name="uq_customtool_client_name"),)
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(foreign_key="client.id", index=True)
+    name: str  # the function name the AI model sees, snake_case
+    description: str = ""  # when to use it and what it returns (for the AI model)
+    method: str = "POST"  # GET | POST | PUT | PATCH | DELETE
+    url: str = ""  # may hold {{placeholders}}, filled from the details the agent collects or the caller
+    # [{name, value, secret}]: a secret header's value is "" here and lives in `secrets`.
+    headers: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    secrets: str = ""  # encrypted {header name (lower-case): value}
+    # [{name, type, description, required, enum}]: the details the agent collects and sends.
+    parameters: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    timeout_secs: float = 8.0
+    wait_message: str = ""  # said while the request runs, e.g. "One moment, let me check."
+    enabled: bool = True
+    all_agents: bool = True  # False = only the agents in agent_ids
+    agent_ids: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    last_used_at: datetime | None = None
+    last_status: str = ""  # ok | error (the last call made during a conversation)
+    last_error: str = ""
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class IncomingWebhook(SQLModel, table=True):
+    """A URL the client's other apps (website forms, Zapier, Make, n8n, their own software) send
+    leads to (app.integrations.webhooks). The URL holds a random token: anyone with it can add
+    leads, so only its hash is searchable and the token itself is encrypted; it can be replaced."""
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(foreign_key="client.id", index=True)
+    name: str
+    token_hash: str = Field(index=True, unique=True)  # sha256 of the URL's token
+    secrets: str = ""  # encrypted {"token": ...}
+    # Where each lead detail is in the request, as a dotted path: {phone: "data.mobile", ...}.
+    # Empty = found automatically from common names (phone, mobile, name, email...).
+    mapping: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    update_existing: bool = True  # a number that's already a lead gets its details filled in
+    enabled: bool = True
+    received: int = 0  # requests accepted
+    leads_added: int = 0
+    last_received_at: datetime | None = None
+    last_error: str = ""
+    recent: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))  # last 20 requests
+    last_payload: str = ""  # the last request body (cut to 8 KB), to help match fields
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class OutgoingWebhook(SQLModel, table=True):
+    """A URL of the client's that VoicePilot sends events to (call results, missed calls, bookings,
+    campaign updates), signed with the webhook's secret (app.integrations.webhooks)."""
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(foreign_key="client.id", index=True)
+    name: str
+    url: str
+    events: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    all_agents: bool = True  # False = only events from the agents in agent_ids
+    agent_ids: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    headers: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))  # as CustomTool.headers
+    secrets: str = ""  # encrypted {"signing_secret": ..., "headers": {name: value}}
+    include_transcript: bool = True
+    enabled: bool = True
+    last_delivery_at: datetime | None = None
+    last_status: str = ""  # ok | error
+    last_error: str = ""
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class WebhookDelivery(SQLModel, table=True):
+    """One event to send to one outgoing webhook. Kept in the database, so a restart or the client's
+    server being down doesn't lose it; retried with growing gaps (app.integrations.webhooks)."""
+
+    id: str = Field(default_factory=_id, primary_key=True)
+    client_id: str = Field(index=True)
+    webhook_id: str = Field(index=True)
+    event: str
+    dedupe_key: str = Field(default="", index=True)  # e.g. "call.completed:<call id>": queued once
+    payload: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    status: str = Field(default="pending", index=True)  # pending | done | failed
+    attempts: int = 0
+    next_at: datetime = Field(default_factory=_now, index=True)
+    response_code: int | None = None
+    response_body: str = ""
+    error: str = ""
+    duration_ms: int | None = None
+    created_at: datetime = Field(default_factory=_now, index=True)
+    delivered_at: datetime | None = None
+
+
 class UsageCharge(SQLModel, table=True):
     """Provider spend outside calls: text chat tests and phrase translation (AI model tokens)."""
 

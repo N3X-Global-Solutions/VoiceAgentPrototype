@@ -1,17 +1,6 @@
 // Types mirror the backend (app/agents/models.py, app/core/db.py). Same-origin calls: the Vite proxy in dev,
 // the backend itself in production. The session cookie is HttpOnly, so it never touches JS.
 
-export type HttpTool = {
-  name: string
-  description: string
-  method: 'GET' | 'POST'
-  url: string
-  headers: Record<string, string>
-  parameters: Record<string, Record<string, unknown>>
-  required: string[]
-  timeout_secs: number
-}
-
 export type ProviderId = 'sarvam' | 'navana' | 'gnani' | 'plivo' // Plivo: voice only
 export type PartKind = 'stt' | 'llm' | 'tts'
 
@@ -32,7 +21,6 @@ export type AgentConfig = {
   goodbye_message: string
   nudge_message: string
   repeat_message: string
-  tools: HttpTool[]
   turn_detection: 'sarvam' | 'fast' // stored value; shown as "Robust" / "Fast"
   end_of_speech_ms: number | null
   important_words: string[]
@@ -49,6 +37,108 @@ export type Agent = {
   version: number
   created_at: string
   updated_at: string
+  tool_names?: string[] // custom tools this agent may use (Integrations → Custom tools)
+}
+
+// ---------------------------------------------------------------- custom tools and webhooks (Integrations)
+
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+export type ToolParamType = 'string' | 'number' | 'integer' | 'boolean'
+export type ToolParam = { name: string; type: ToolParamType; description: string; required: boolean; enum: string[] }
+/** A header sent with a request. A secret one's value never comes back from the server: has_value says it's saved. */
+export type HeaderRow = { name: string; value: string; secret: boolean; has_value?: boolean }
+
+export type CustomToolInput = {
+  name: string
+  description: string
+  method: HttpMethod
+  url: string
+  headers: HeaderRow[]
+  parameters: ToolParam[]
+  timeout_secs: number
+  wait_message: string
+  enabled: boolean
+  all_agents: boolean
+  agent_ids: string[]
+}
+
+export type CustomTool = CustomToolInput & {
+  id: string
+  client_id: string
+  last_used_at: string | null
+  last_status: '' | 'ok' | 'error'
+  last_error: string
+  created_at: string
+  updated_at: string
+}
+
+export type ToolTestResult = {
+  ok: boolean
+  error: string
+  status_code: number | null
+  duration_ms: number
+  request: { method: string; url: string; params: Record<string, unknown> | null; body: Record<string, unknown> | null }
+  content_type: string
+  response_text: string
+  result: Record<string, unknown> // what the agent gets back
+}
+
+export type WebhookRecent = { at: string; ok: boolean; created: number; updated: number; skipped: number; error: string }
+export type MappableField = 'phone' | 'first_name' | 'last_name' | 'name' | 'email'
+
+export type IncomingWebhookInput = { name: string; mapping: Partial<Record<MappableField, string>>; update_existing: boolean; enabled: boolean }
+export type IncomingWebhook = IncomingWebhookInput & {
+  id: string
+  client_id: string
+  url: string
+  received: number
+  leads_added: number
+  last_received_at: string | null
+  last_error: string
+  recent: WebhookRecent[]
+  last_payload: string
+  created_at: string
+  updated_at: string
+}
+
+export type OutgoingWebhookInput = {
+  name: string
+  url: string
+  events: string[]
+  all_agents: boolean
+  agent_ids: string[]
+  headers: HeaderRow[]
+  include_transcript: boolean
+  enabled: boolean
+}
+export type OutgoingWebhook = OutgoingWebhookInput & {
+  id: string
+  client_id: string
+  last_delivery_at: string | null
+  last_status: '' | 'ok' | 'error'
+  last_error: string
+  created_at: string
+  updated_at: string
+}
+
+export type WebhookEvent = { id: string; label: string; description: string }
+export type WebhookList = { incoming: IncomingWebhook[]; outgoing: OutgoingWebhook[]; events: WebhookEvent[]; default_events: string[]; public_base: string }
+
+export type WebhookDelivery = {
+  id: string
+  client_id: string
+  webhook_id: string
+  event: string
+  payload: Record<string, unknown>
+  status: 'pending' | 'done' | 'failed'
+  attempts: number
+  next_at: string
+  response_code: number | null
+  response_body: string
+  error: string
+  duration_ms: number | null
+  created_at: string
+  delivered_at: string | null
 }
 
 export type Client = {
@@ -625,6 +715,29 @@ export const api = {
   integrationActivity: (id: string) => request<SyncActivity[]>(`/api/integrations/${id}/activity`),
   disconnectIntegration: (id: string) => request<void>(`/api/integrations/${id}`, { method: 'DELETE' }),
   testIntegration: (id: string) => request<{ message: string; integration: Integration }>(`/api/integrations/${id}/test`, { method: 'POST' }),
+  customTools: (clientId: string) => request<CustomTool[]>(`/api/clients/${clientId}/tools`),
+  addCustomTool: (clientId: string, tool: CustomToolInput) => request<CustomTool>(`/api/clients/${clientId}/tools`, { method: 'POST', body: JSON.stringify(tool) }),
+  updateCustomTool: (id: string, tool: CustomToolInput) => request<CustomTool>(`/api/tools/${id}`, { method: 'PUT', body: JSON.stringify(tool) }),
+  deleteCustomTool: (id: string) => request<void>(`/api/tools/${id}`, { method: 'DELETE' }),
+  testCustomTool: (clientId: string, tool: CustomToolInput, toolId: string, args: Record<string, unknown>) =>
+    request<ToolTestResult>(`/api/clients/${clientId}/tools/test`, { method: 'POST', body: JSON.stringify({ tool, tool_id: toolId, arguments: args }) }),
+  webhooks: (clientId: string) => request<WebhookList>(`/api/clients/${clientId}/webhooks`),
+  addIncomingWebhook: (clientId: string, hook: IncomingWebhookInput) =>
+    request<IncomingWebhook>(`/api/clients/${clientId}/webhooks/incoming`, { method: 'POST', body: JSON.stringify(hook) }),
+  updateIncomingWebhook: (id: string, hook: IncomingWebhookInput) => request<IncomingWebhook>(`/api/webhooks/incoming/${id}`, { method: 'PUT', body: JSON.stringify(hook) }),
+  rotateIncomingWebhook: (id: string) => request<IncomingWebhook>(`/api/webhooks/incoming/${id}/rotate`, { method: 'POST' }),
+  deleteIncomingWebhook: (id: string) => request<void>(`/api/webhooks/incoming/${id}`, { method: 'DELETE' }),
+  addOutgoingWebhook: (clientId: string, hook: OutgoingWebhookInput) =>
+    request<OutgoingWebhook & { signing_secret: string }>(`/api/clients/${clientId}/webhooks/outgoing`, { method: 'POST', body: JSON.stringify(hook) }),
+  updateOutgoingWebhook: (id: string, hook: OutgoingWebhookInput) => request<OutgoingWebhook>(`/api/webhooks/outgoing/${id}`, { method: 'PUT', body: JSON.stringify(hook) }),
+  deleteOutgoingWebhook: (id: string) => request<void>(`/api/webhooks/outgoing/${id}`, { method: 'DELETE' }),
+  webhookSecret: (id: string) => request<{ signing_secret: string }>(`/api/webhooks/outgoing/${id}/secret`, { method: 'POST' }),
+  rotateWebhookSecret: (id: string) => request<{ signing_secret: string }>(`/api/webhooks/outgoing/${id}/rotate`, { method: 'POST' }),
+  testOutgoingWebhook: (id: string, event: string) =>
+    request<{ delivery: WebhookDelivery; webhook: OutgoingWebhook }>(`/api/webhooks/outgoing/${id}/test`, { method: 'POST', body: JSON.stringify({ event }) }),
+  webhookDeliveries: (id: string, status = '') =>
+    request<{ items: WebhookDelivery[]; counts: Record<'pending' | 'done' | 'failed', number> }>(`/api/webhooks/outgoing/${id}/deliveries${status ? `?status=${status}` : ''}`),
+  resendDelivery: (id: string) => request<WebhookDelivery>(`/api/webhook-deliveries/${id}/resend`, { method: 'POST' }),
   call: (id: string) => request<CallSession>(`/api/calls/${encodeURIComponent(id)}`),
   calls: (agentId?: string, limit = 50) =>
     request<CallSession[]>(`/api/calls?limit=${limit}${agentId ? `&agent_id=${encodeURIComponent(agentId)}` : ''}`),

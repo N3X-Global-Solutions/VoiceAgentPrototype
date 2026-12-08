@@ -90,10 +90,12 @@ def create(db: Session, campaign: Campaign, sources: list[str], created_after: d
 
 
 def _slack(db: Session, campaign: Campaign, event: str, reason: str = "") -> None:
-    """Tell the client's Slack (if connected) that the campaign started, paused or finished."""
-    from app.integrations import slack  # avoids an import cycle at load
+    """Tell the client's Slack (if connected) and outgoing webhooks that the campaign started,
+    paused or finished."""
+    from app.integrations import slack, webhooks  # avoids an import cycle at load
 
     slack.notify_campaign(db, campaign, event, reason)
+    webhooks.notify_campaign(db, campaign, event, reason)
 
 
 def add_arrivals(db: Session, campaign: Campaign) -> int:

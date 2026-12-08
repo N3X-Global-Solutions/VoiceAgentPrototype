@@ -42,7 +42,7 @@ from pipecat.turns.user_mute.mute_until_first_bot_complete_user_mute_strategy im
 from pipecat.workers.runner import WorkerRunner
 
 from app.core import config
-from app.agents.models import AgentConfig, HttpTool
+from app.agents.models import AgentConfig
 from app.voice.call_metrics import CallMetricsObserver
 from app.core.db import Agent, CallSession, Lead, engine
 from app.outreach.analysis import schedule_analysis
@@ -50,30 +50,24 @@ from app.outreach.builtin_tools import BuiltinTool
 from app.outreach.leads import link_inbound_caller, on_call_ended
 from app.outreach.runtime import prepare_call
 from app.core.errors import public_error
-from app.agents.tools import END_CALL_DESCRIPTION, run_http_tool
+from app.agents.tools import END_CALL_DESCRIPTION
 from app.providers import catalog, factory
 
-def _tool_schema(tool: HttpTool) -> FunctionSchema:
-    return FunctionSchema(
-        name=tool.name,
-        description=tool.description,
-        properties=tool.parameters,
-        required=tool.required,
-    )
+def _builtin_handler(tool: BuiltinTool, call_id: str, metrics: CallMetricsObserver):
+    """Runs a tool the agent asked for. A custom tool (the client's own API) may say a short line
+    while it runs, and its result is noted in the call's transcript."""
 
-
-def _http_tool_handler(tool: HttpTool):
-    async def handler(params: FunctionCallParams):
-        await params.result_callback(await run_http_tool(tool, dict(params.arguments or {})))
-
-    return handler
-
-
-def _builtin_handler(tool: BuiltinTool, call_id: str):
     async def handler(params: FunctionCallParams):
         args = dict(params.arguments or {})
         logger.info(f"[{call_id}] {tool.name} {args}")
-        await params.result_callback(await tool.run(args))
+        if tool.wait_message:
+            await params.llm.push_frame(TTSSpeakFrame(tool.wait_message))
+        result = await tool.run(args)
+        if tool.custom:
+            fine = result.get("ok") is not False or "Ask the caller" in str(result.get("error", ""))
+            code = f" ({result['status_code']})" if result.get("status_code") else ""
+            metrics.add_event(f"Used the {tool.name} tool{code}." if fine else f"The {tool.name} tool didn't work{code}: the agent was told it's unavailable.")
+        await params.result_callback(result)
 
     return handler
 
@@ -199,7 +193,7 @@ async def run_agent_call(
         db.refresh(call)
         call_id = call.id
         # The lead's {{variables}} filled in, plus what's known about them and the knowledge base.
-        setup = prepare_call(db, agent, cfg, lead, direction)
+        setup = prepare_call(db, agent, cfg, lead, direction, call_id)
     cfg = setup.cfg
 
     worker: PipelineWorker | None = None
@@ -256,13 +250,9 @@ async def run_agent_call(
 
         llm.register_function("end_call", end_call)
 
-    for tool in cfg.tools:
-        functions.append(_tool_schema(tool))
-        llm.register_function(tool.name, _http_tool_handler(tool))
-
-    for builtin in setup.tools:  # knowledge-base search, calendar booking...
+    for builtin in setup.tools:  # knowledge-base search, calendar booking, the client's custom tools
         functions.append(FunctionSchema(name=builtin.name, description=builtin.description, properties=builtin.parameters, required=builtin.required))
-        llm.register_function(builtin.name, _builtin_handler(builtin, call_id))
+        llm.register_function(builtin.name, _builtin_handler(builtin, call_id, metrics))
 
     messages = [
         {"role": "system", "content": setup.system_prompt},

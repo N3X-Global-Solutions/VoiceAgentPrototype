@@ -1,7 +1,7 @@
 """After-call analysis: one AI-model request per answered call turns the transcript into a summary,
 an outcome, a callback time and the agent's capture fields. The result is saved on the call
 (call.analysis), copied to its lead and campaign entry, later written back to the CRM, and posted to
-the client's Slack if connected."""
+the client's Slack if connected, and to the client's outgoing webhooks."""
 
 import asyncio
 import json
@@ -71,9 +71,10 @@ async def analyze_call(call_id: str) -> None:
         transcript = _transcript_text(call)
         if "Caller:" not in transcript:
             if call.status == "completed":  # picked up, but nobody spoke
-                from app.integrations import slack
+                from app.integrations import slack, webhooks
 
                 slack.notify_missed(db, call, final=not call.campaign_id)
+                webhooks.notify_missed(db, call, final=not call.campaign_id)
                 db.commit()
             return  # nothing to analyse
         cfg = AgentConfig.model_validate(agent.config)
@@ -92,9 +93,10 @@ async def analyze_call(call_id: str) -> None:
             if providers:
                 call.analysis = {"error": "The summary could not be generated.", "at": now().isoformat()}
                 db.add(call)
-            from app.integrations import slack
+            from app.integrations import slack, webhooks
 
             slack.notify_call(db, call)  # posted without a summary
+            webhooks.notify_call(db, call)
             db.commit()
             return
 
@@ -129,8 +131,9 @@ async def analyze_call(call_id: str) -> None:
             from app.integrations.sync import enqueue_write_back  # avoids an import cycle at load
 
             enqueue_write_back(db, lead, call.id, "call_result")
-        from app.integrations import slack  # avoids an import cycle at load
+        from app.integrations import slack, webhooks  # avoids an import cycle at load
 
         slack.notify_call(db, call)
+        webhooks.notify_call(db, call)
         db.commit()
         logger.info(f"[{call_id}] analysed: {analysis['outcome']}")

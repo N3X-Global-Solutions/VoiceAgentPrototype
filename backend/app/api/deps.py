@@ -6,11 +6,13 @@ client can't even learn whether another client's agent, number or call exists.
 
 from fastapi import HTTPException
 from sqlmodel import Session, select
+from sqlalchemy.orm import object_session
 
 from app.agents.models import AgentConfig
 from app.core import accounts
 from app.core.db import Agent, CallSession, Client, PhoneLine
 from app.core.security import Principal
+from app.integrations import custom_tools
 from app.providers.factory import missing_keys_message
 from app.telephony.lines import line_out
 
@@ -62,18 +64,23 @@ def require_provider_keys(agent: Agent, who: Principal) -> None:
         raise HTTPException(400, message)
 
 
-def agent_out(agent: Agent) -> dict:
-    """Agent with its config normalized, so agents saved before a new setting existed get its default."""
-    return {**agent.model_dump(), "config": AgentConfig.model_validate(agent.config).model_dump()}
+def agent_out(agent: Agent, tool_names: list[str] | None = None) -> dict:
+    """Agent with its config normalized, so agents saved before a new setting existed get its
+    default, and the names of the custom tools it may use (Integrations → Custom tools)."""
+    if tool_names is None:
+        with_tools = custom_tools.names_by_agent(object_session(agent), agent.client_id, [agent.id]) if object_session(agent) else {}
+        tool_names = with_tools.get(agent.id, [])
+    return {**agent.model_dump(), "config": AgentConfig.model_validate(agent.config).model_dump(), "tool_names": tool_names}
 
 
 def client_payload(db: Session, client: Client, who: Principal) -> dict:
     agents = db.exec(select(Agent).where(Agent.client_id == client.id).order_by(Agent.created_at)).all()
     phone_lines = db.exec(select(PhoneLine).where(PhoneLine.client_id == client.id).order_by(PhoneLine.created_at)).all()
+    tools = custom_tools.names_by_agent(db, client.id, [a.id for a in agents])
     payload = {
         **client.model_dump(),
         "contact_email": client.contact_email or "",
-        "agents": [agent_out(a) for a in agents],
+        "agents": [agent_out(a, tools.get(a.id, [])) for a in agents],
         "phone_lines": [line_out(x) for x in phone_lines],
     }
     if who.is_admin:  # portal logins (with any temporary password) are for the admin only

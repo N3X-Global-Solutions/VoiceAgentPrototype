@@ -8,20 +8,6 @@ from app.providers import catalog
 from app.providers.catalog import LANGUAGES, SCRIPTS  # noqa: F401  (re-exported)
 
 
-class HttpTool(BaseModel):
-    """A tool the agent can call mid-conversation: we call your HTTP endpoint."""
-
-    name: str = Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
-    description: str = Field(min_length=1, max_length=1000)
-    method: Literal["GET", "POST"] = "POST"
-    url: str = Field(pattern=r"^https?://")
-    headers: dict[str, str] = Field(default_factory=dict)
-    # JSON Schema "properties" for the arguments the LLM must fill in.
-    parameters: dict[str, dict] = Field(default_factory=dict)
-    required: list[str] = Field(default_factory=list)
-    timeout_secs: float = Field(default=8.0, ge=1, le=30)
-
-
 class CaptureField(BaseModel):
     """A detail the after-call analysis pulls out of the conversation, e.g. budget or preferred area."""
 
@@ -49,7 +35,8 @@ class AgentConfig(BaseModel):
     goodbye_message: str = "Thank you for calling. Goodbye!"
     nudge_message: str = "Are you still there?"  # said after the caller is silent for idle_timeout_secs
     repeat_message: str = "Sorry, could you say that again?"  # said if the LLM fails on a turn
-    tools: list[HttpTool] = Field(default_factory=list)
+    # The client's own APIs (custom tools) are set up on the Integrations page, not here: see
+    # app.integrations.custom_tools. Old configs' "tools" are moved there at startup.
     # Turn detection: "sarvam" = Sarvam's server-side VAD decides when the caller stopped
     # (Sarvam's recommendation for noisy lines); "fast" = local Silero VAD decides after a
     # short pause and tells Sarvam to finalize at once (measured ~0.9-1.1 s quicker to answer).
@@ -104,14 +91,6 @@ class AgentConfig(BaseModel):
         if not catalog.voice_fits(voice, self.language):
             raise ValueError(f"The voice {voice['name']} doesn't speak {LANGUAGES[self.language]}")
         return self
-
-    @field_validator("tools")
-    @classmethod
-    def _unique_tool_names(cls, tools: list[HttpTool]) -> list[HttpTool]:
-        names = [t.name for t in tools]
-        if len(names) != len(set(names)) or "end_call" in names:
-            raise ValueError("Tool names must be unique and must not be 'end_call'")
-        return tools
 
     def language_rule(self) -> str:
         name = LANGUAGES[self.language]

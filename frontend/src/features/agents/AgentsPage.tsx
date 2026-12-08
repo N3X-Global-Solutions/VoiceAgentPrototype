@@ -28,8 +28,8 @@ export function AgentsPage({ clients, catalog, health, navigate }: { clients: Cl
         title="Agents"
         description={
           isAdmin
-            ? 'Every voice agent on the platform, across all clients. Open one to edit its prompt, voice and tools, and test it live.'
-            : 'Your voice agents. Open one to edit its prompt, voice and tools, and test it live.'
+            ? 'Every voice agent on the platform, across all clients. Open one to edit its prompt and voice, and test it live.'
+            : 'Your voice agents. Open one to edit its prompt and voice, and test it live. Add tools on the Integrations page.'
         }
         actions={
           <button className="btn btn-primary" onClick={() => navigate({ page: 'new' })}>
@@ -113,9 +113,9 @@ export function AgentsPage({ clients, catalog, health, navigate }: { clients: Cl
                       <Badge icon="zap">
                         {agent.config.turn_detection === 'fast' ? 'Fast' : 'Robust'}
                       </Badge>
-                      {agent.config.tools.length > 0 && (
-                        <Badge icon="wrench">
-                          {agent.config.tools.length} tool{agent.config.tools.length === 1 ? '' : 's'}
+                      {(agent.tool_names?.length ?? 0) > 0 && (
+                        <Badge icon="wrench" title={agent.tool_names?.join(', ')}>
+                          {agent.tool_names?.length} tool{agent.tool_names?.length === 1 ? '' : 's'}
                         </Badge>
                       )}
                     </div>
