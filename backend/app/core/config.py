@@ -65,6 +65,7 @@ CREDENTIALS_KEY = os.getenv("CREDENTIALS_KEY", "")
 #   {OAUTH_REDIRECT_BASE}/api/integrations/calendly/callback (Calendly developer portal)
 #   {OAUTH_REDIRECT_BASE}/api/integrations/hubspot/callback  (HubSpot developer account)
 #   {OAUTH_REDIRECT_BASE}/api/integrations/salesforce/callback (Salesforce External Client App)
+#   {OAUTH_REDIRECT_BASE}/api/integrations/slack/callback    (Slack app: OAuth & Permissions)
 ZOHO_CLIENT_ID = os.getenv("ZOHO_CLIENT_ID", "").strip()
 ZOHO_CLIENT_SECRET = os.getenv("ZOHO_CLIENT_SECRET", "").strip()
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
@@ -81,6 +82,11 @@ SALESFORCE_CLIENT_SECRET = os.getenv("SALESFORCE_CLIENT_SECRET", "").strip()
 # Where clients sign in. https://test.salesforce.com signs in to sandboxes instead of real orgs.
 SALESFORCE_LOGIN_URL = os.getenv("SALESFORCE_LOGIN_URL", "https://login.salesforce.com").strip().rstrip("/")
 SALESFORCE_API_VERSION = os.getenv("SALESFORCE_API_VERSION", "v64.0").strip()
+# Slack: the Slack app's Client ID, Client Secret and Signing Secret (Basic Information page). The
+# signing secret checks that button clicks, /voicepilot commands and events really come from Slack.
+SLACK_CLIENT_ID = os.getenv("SLACK_CLIENT_ID", "").strip()
+SLACK_CLIENT_SECRET = os.getenv("SLACK_CLIENT_SECRET", "").strip()
+SLACK_SIGNING_SECRET = os.getenv("SLACK_SIGNING_SECRET", "").strip()
 # The address people open the app on (the sign-in comes back here). Defaults to PUBLIC_BASE_URL;
 # locally set it to http://localhost:5173 (dev UI) or http://localhost:7860.
 OAUTH_REDIRECT_BASE = (os.getenv("OAUTH_REDIRECT_BASE", "") or PUBLIC_BASE_URL).rstrip("/")

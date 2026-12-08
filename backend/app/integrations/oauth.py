@@ -16,6 +16,8 @@ Security:
   stops accepting it, the client pastes a new one.
 - Salesforce says which server the org lives on (instance_url). Our access token is sent there, so
   only real Salesforce domains are accepted.
+- Slack gives a bot token for the workspace. It doesn't expire unless the Slack app has token
+  rotation turned on; then it comes with a refresh token like the others.
 """
 
 import asyncio
@@ -92,6 +94,22 @@ PROVIDERS: dict[str, dict] = {
         # (api)" and "Perform requests at any time (refresh_token, offline_access)".
         "scopes": ["api", "refresh_token"],
     },
+    "slack": {
+        "name": "Slack",
+        "app": "slack",
+        # Bot scopes; the Slack app (deploy/slack-app-manifest.yml) must list the same ones.
+        "scopes": [
+            "chat:write",  # post call summaries and alerts
+            "chat:write.public",  # ...in any public channel, without being invited first
+            "channels:read",  # list public channels to choose from
+            "groups:read",  # ...and private channels VoicePilot was invited to
+            "channels:join",  # join the chosen public channel
+            "im:write",  # message people directly about hot leads
+            "users:read",  # list people to mention or message
+            "usergroups:read",  # list user groups (e.g. @sales) to mention
+            "commands",  # the /voicepilot command
+        ],
+    },
 }
 
 NONCE_COOKIE = "vas_oauth"
@@ -122,6 +140,11 @@ SALESFORCE_TOKEN = f"{SALESFORCE_LOGIN}/services/oauth2/token"
 SALESFORCE_INSTANCE_ALLOWED = re.compile(r"^https://[a-z0-9-]+(\.[a-z0-9-]+)*\.(salesforce\.com|force\.com|cloudforce\.com|salesforce\.mil|sfcrmproducts\.cn)$", re.IGNORECASE)
 SALESFORCE_ID_URL = re.compile(r"/id/([A-Za-z0-9]{15,18})/([A-Za-z0-9]{15,18})/?$")
 
+SLACK_AUTH = "https://slack.com/oauth/v2/authorize"
+SLACK_API = "https://slack.com/api"
+SLACK_TOKEN = f"{SLACK_API}/oauth.v2.access"
+NO_EXPIRY = 10 * 365 * 24 * 3600  # Slack bot tokens without rotation never expire
+
 
 class OAuthError(Exception):
     """Connecting failed; the message is shown to the client."""
@@ -140,12 +163,16 @@ def app_credentials(app: str) -> tuple[str, str]:
         return config.HUBSPOT_CLIENT_ID, config.HUBSPOT_CLIENT_SECRET
     if app == "salesforce":
         return config.SALESFORCE_CLIENT_ID, config.SALESFORCE_CLIENT_SECRET
+    if app == "slack":
+        return config.SLACK_CLIENT_ID, config.SLACK_CLIENT_SECRET
     return config.GOOGLE_CLIENT_ID, config.GOOGLE_CLIENT_SECRET
 
 
 def available(provider: str) -> bool:
     """N3X's OAuth app for this provider is set up on the server."""
     cid, secret = app_credentials(PROVIDERS[provider]["app"])
+    if provider == "slack" and not config.SLACK_SIGNING_SECRET:
+        return False  # buttons and /voicepilot can't be trusted without it
     return bool(cid and secret and config.OAUTH_REDIRECT_BASE)
 
 
@@ -231,6 +258,9 @@ def authorize_url(provider: str, state: str, nonce: str) -> str:
             "prompt": "login",  # always ask, so the client signs in to their own org, not one already open
         }
         return f"{SALESFORCE_LOGIN}/services/oauth2/authorize?{urlencode(params)}"
+    if info["app"] == "slack":
+        params = {"client_id": client_id, "scope": ",".join(info["scopes"]), "redirect_uri": redirect_uri("slack"), "state": state}
+        return f"{SLACK_AUTH}?{urlencode(params)}"
     if info["app"] == "zoho":
         params = {
             "scope": ",".join(info["scopes"]),
@@ -359,6 +389,44 @@ async def _exchange_salesforce(http: httpx.AsyncClient, code: str, nonce: str) -
     return tokens, settings, org_name or f"Salesforce org {org_id}"
 
 
+async def _exchange_slack(http: httpx.AsyncClient, code: str) -> tuple[dict, dict, str]:
+    client_id, client_secret = app_credentials("slack")
+    resp = await http.post(SLACK_TOKEN, data={"client_id": client_id, "client_secret": client_secret, "code": code, "redirect_uri": redirect_uri("slack")})
+    data = resp.json() if resp.content else {}
+    if resp.status_code >= 300 or not data.get("ok") or not data.get("access_token"):
+        logger.warning(f"Slack token exchange failed: {resp.status_code} {str(data.get('error') or data)[:200]}")
+        raise OAuthError(f"Slack didn't accept the sign-in ({data.get('error', resp.status_code)}). Check the Slack app's redirect URL, then try again.")
+    granted = set((data.get("scope") or "").split(","))
+    missing = [s for s in PROVIDERS["slack"]["scopes"] if s not in granted]
+    if any(s in missing for s in ("chat:write", "channels:read")):
+        raise OAuthError("Slack didn't allow posting messages. Add VoicePilot again and allow everything it asks for.")
+    team = data.get("team") or {}
+    enterprise = data.get("enterprise") or {}
+    team_id = team.get("id") or enterprise.get("id") or ""
+    if not team_id:
+        raise OAuthError("Slack didn't say which workspace VoicePilot was added to. Try again.")
+    token = data["access_token"]
+    team_url = ""
+    look = await http.post(f"{SLACK_API}/auth.test", headers={"Authorization": f"Bearer {token}"})
+    if look.status_code < 300 and look.content and look.json().get("ok"):
+        team_url = (look.json().get("url") or "").rstrip("/")
+    settings = {
+        "team_id": team_id,
+        "team_name": team.get("name") or enterprise.get("name") or "",
+        "team_url": team_url if team_url.startswith("https://") else "",
+        "enterprise_id": enterprise.get("id") or "",
+        "bot_user_id": data.get("bot_user_id") or "",
+        "app_id": data.get("app_id") or "",
+        "installed_by": (data.get("authed_user") or {}).get("id") or "",
+        "missing_scopes": missing,
+    }
+    if data.get("refresh_token"):  # token rotation is on for the Slack app
+        tokens = {"access_token": token, "refresh_token": data["refresh_token"], "expires_at": time.time() + int(data.get("expires_in") or 43200) - 60}
+    else:
+        tokens = {"access_token": token, "expires_at": time.time() + NO_EXPIRY}
+    return tokens, settings, settings["team_name"] or f"Slack workspace {team_id}"
+
+
 async def exchange_code(provider: str, code: str, params: dict[str, str], nonce: str = "") -> tuple[dict, dict, str]:
     """Trade the sign-in code for tokens. Returns (tokens, settings, account label)."""
     app = PROVIDERS[provider]["app"]
@@ -370,6 +438,8 @@ async def exchange_code(provider: str, code: str, params: dict[str, str], nonce:
             return await _exchange_hubspot(http, code)
         if app == "salesforce":
             return await _exchange_salesforce(http, code, nonce)
+        if app == "slack":
+            return await _exchange_slack(http, code)
         if app == "zoho":
             accounts = (params.get("accounts-server") or ZOHO_ACCOUNTS).rstrip("/")
             if not ZOHO_ACCOUNTS_ALLOWED.match(accounts):
@@ -457,6 +527,8 @@ async def access_token(db: Session, integration: Integration, *, force: bool = F
                 resp = await http.post(HUBSPOT_TOKEN, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
             elif app == "salesforce":
                 resp = await http.post(SALESFORCE_TOKEN, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
+            elif app == "slack":  # Slack answers 200 with {"ok": false, "error": ...} when it refuses
+                resp = await http.post(SLACK_TOKEN, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
             else:
                 url = f"{integration.settings.get('accounts_server', ZOHO_ACCOUNTS)}/oauth/v2/token" if app == "zoho" else GOOGLE_TOKEN
                 resp = await http.post(url, data={"grant_type": "refresh_token", "client_id": client_id, "client_secret": client_secret, "refresh_token": refresh})
@@ -480,7 +552,17 @@ async def access_token(db: Session, integration: Integration, *, force: bool = F
 
 async def revoke(integration: Integration) -> None:
     """Best effort: tell the provider to forget our access when the client disconnects."""
-    refresh = crypto.decrypt(integration.secrets).get("refresh_token")
+    stored = crypto.decrypt(integration.secrets)
+    if PROVIDERS[integration.provider]["app"] == "slack":
+        # Revoking the bot token removes VoicePilot from the workspace.
+        if stored.get("access_token") and stored.get("expires_at", 0) > time.time():
+            try:
+                async with httpx.AsyncClient(timeout=10) as http:
+                    await http.post(f"{SLACK_API}/auth.revoke", headers={"Authorization": f"Bearer {stored['access_token']}"})
+            except httpx.HTTPError as e:
+                logger.warning(f"Could not revoke the Slack token: {e}")
+        return
+    refresh = stored.get("refresh_token")
     if not refresh:
         return
     try:

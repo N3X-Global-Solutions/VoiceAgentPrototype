@@ -1,5 +1,5 @@
-"""Integrations: a client connects Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar or
-Calendly (app.integrations).
+"""Integrations: a client connects Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar,
+Calendly or Slack (app.integrations).
 
 Connect -> the provider's sign-in -> /api/integrations/{zoho|hubspot|salesforce|google|calendly}/callback -> back
 to the Integrations page. The callback is public (the provider sends the browser there) and trusts
@@ -7,10 +7,14 @@ only the signed state plus the nonce cookie set by Connect.
 
 HubSpot also calls /api/integrations/hubspot/webhook when contacts change (if the HubSpot app has
 webhook subscriptions); it is public too and trusts only HubSpot's request signature.
+
+Slack calls /api/integrations/slack/{interactive|commands|events} (buttons on call summaries, the
+/voicepilot command, app removed); public, and trusted only with Slack's request signature.
 """
 
 import json
 import re
+from urllib.parse import parse_qs
 from contextlib import contextmanager
 from typing import Literal
 
@@ -23,9 +27,9 @@ from sqlmodel import Session, select
 
 from app.api.deps import client_or_404
 from app.core import crypto
-from app.core.db import Agent, Integration, Lead, SyncJob, get_session
+from app.core.db import Agent, CallSession, Integration, Lead, PhoneLine, SyncJob, get_session
 from app.core.security import Principal, principal
-from app.integrations import calendly, google, hubspot, oauth, salesforce, zoho
+from app.integrations import calendly, google, hubspot, oauth, salesforce, slack, zoho
 from app.integrations.oauth import PROVIDERS, OAuthError, ReconnectNeeded
 from app.integrations.sync import sync_now
 from app.outreach.leads import OUTCOMES, display_name, now
@@ -105,6 +109,10 @@ async def _save_connection(db: Session, client_id: str, provider: str, tokens: d
     previous_user = (integration.settings or {}).get("user_uri") if integration else None
     previous_hub = (integration.settings or {}).get("hub_id") if integration else None
     previous_org = (integration.settings or {}).get("org_id") if integration else None
+    previous_team = (integration.settings or {}).get("team_id") if integration else None
+    if integration is not None and provider == "slack":
+        integration.secrets = crypto.encrypt({})  # a new install's token replaces the old one
+        integration.status = "connected"
     if integration is not None and provider == "hubspot":
         # Signing in and pasting a token replace each other: drop the old tokens so a stale refresh
         # token (or pasted token) doesn't linger. HubSpot's sign-in always gives a fresh refresh token.
@@ -116,7 +124,11 @@ async def _save_connection(db: Session, client_id: str, provider: str, tokens: d
         integration.secrets = crypto.encrypt({})
     if integration is None:
         integration = Integration(client_id=client_id, provider=provider)
-    elif (provider == "hubspot" and previous_hub != settings.get("hub_id")) or (provider == "salesforce" and previous_org != settings.get("org_id")):
+    elif (
+        (provider == "hubspot" and previous_hub != settings.get("hub_id"))
+        or (provider == "salesforce" and previous_org != settings.get("org_id"))
+        or (provider == "slack" and previous_team != settings.get("team_id"))
+    ):
         # Another HubSpot account or Salesforce org: start afresh (its records and lists are different).
         reconnect = False
         integration.settings, integration.sync_cursor, integration.last_sync_at, integration.last_sync_result = {}, "", None, {}
@@ -126,7 +138,9 @@ async def _save_connection(db: Session, client_id: str, provider: str, tokens: d
     db.commit()
     db.refresh(integration)
     try:  # fill in the account name and sensible defaults
-        if provider == "zoho_crm":
+        if provider == "slack" and not reconnect:
+            integration.settings = {**slack.default_settings(), **integration.settings}
+        elif provider == "zoho_crm":
             integration.account = await zoho.org_name(db, integration)
             if not reconnect:
                 integration.settings = {**integration.settings, **zoho.default_settings((await zoho.lead_options(db, integration))["statuses"])}
@@ -310,6 +324,64 @@ class CalendlySettings(BaseModel):
     agent_ids: list[str] = Field(default_factory=list)
 
 
+class SlackSettings(BaseModel):
+    channel: str = Field(default="", max_length=30)
+    post_answered: bool = True
+    outcomes: list[str] = Field(default_factory=lambda: list(OUTCOMES))
+    post_unanswered: Literal["never", "final", "every"] = "final"
+    directions: list[str] = Field(default_factory=lambda: list(slack.DIRECTIONS))
+    agent_ids: list[str] = Field(default_factory=list, max_length=200)
+    routes: dict[str, str] = Field(default_factory=dict)
+    hot_outcomes: list[str] = Field(default_factory=lambda: list(slack.DEFAULTS["hot_outcomes"]))
+    mentions: list[str] = Field(default_factory=list, max_length=20)
+    dm_users: list[str] = Field(default_factory=list, max_length=20)
+    show_fields: bool = True
+    transcript: bool = False
+    buttons: bool = True
+    mask_phone: bool = False
+    campaign_updates: bool = True
+    alerts: bool = True
+    alerts_channel: str = Field(default="", max_length=30)
+    digest: bool = False
+    digest_time: str = "19:00"
+    digest_channel: str = Field(default="", max_length=30)
+    slash_calls: bool = False
+    call_agent_id: str = Field(default="", max_length=40)
+    call_line_id: str = Field(default="", max_length=40)
+
+    @field_validator("outcomes", "hot_outcomes")
+    @classmethod
+    def _outcomes(cls, v: list[str]) -> list[str]:
+        return [k for k in OUTCOMES if k in v]
+
+    @field_validator("directions")
+    @classmethod
+    def _directions(cls, v: list[str]) -> list[str]:
+        return [d for d in slack.DIRECTIONS if d in v]
+
+    @field_validator("routes")
+    @classmethod
+    def _routes(cls, v: dict[str, str]) -> dict[str, str]:
+        return {k: c for k, c in v.items() if k in (*OUTCOMES, "missed") and c}
+
+    @field_validator("mentions")
+    @classmethod
+    def _mentions(cls, v: list[str]) -> list[str]:
+        return list(dict.fromkeys(m for m in v if m in slack.SPECIAL_MENTIONS or slack.USER_ID.match(m) or slack.GROUP_ID.match(m)))
+
+    @field_validator("dm_users")
+    @classmethod
+    def _people(cls, v: list[str]) -> list[str]:
+        return list(dict.fromkeys(u for u in v if slack.USER_ID.match(u)))
+
+    @field_validator("digest_time")
+    @classmethod
+    def _time(cls, v: str) -> str:
+        if not _TIME.match(v):
+            raise ValueError("Times are HH:MM, e.g. 19:00")
+        return v
+
+
 class CalendarSettings(BaseModel):
     calendar_id: str = Field(default="primary", max_length=300)
     duration_minutes: int = Field(default=30, ge=10, le=240)
@@ -338,7 +410,7 @@ def _provider_errors(db: Session, integration: Integration):
         db.add(integration)
         db.commit()
         raise HTTPException(409, str(e)) from e
-    except (zoho.ZohoError, google.GoogleError, calendly.CalendlyError, hubspot.HubSpotError, salesforce.SalesforceError) as e:
+    except (zoho.ZohoError, google.GoogleError, calendly.CalendlyError, hubspot.HubSpotError, salesforce.SalesforceError, slack.SlackError, slack.SlackRefused) as e:
         raise HTTPException(422, str(e)) from e
     except httpx.HTTPError as e:
         logger.warning(f"{integration.provider} lookup failed: {e!r}")
@@ -360,6 +432,8 @@ async def update_settings(integration_id: str, body: dict, who: Principal = Depe
         new = await _hubspot_settings(db, integration, HubSpotSettings.model_validate(body))
     elif integration.provider == "salesforce":
         new = await _salesforce_settings(db, integration, SalesforceSettings.model_validate(body))
+    elif integration.provider == "slack":
+        new = await _slack_settings(db, integration, SlackSettings.model_validate(body))
     elif integration.provider == "google_sheets":
         parsed = SheetsSettings.model_validate(body)
         sid = google.spreadsheet_id(parsed.spreadsheet)
@@ -478,6 +552,144 @@ async def _salesforce_settings(db: Session, integration: Integration, parsed: Sa
     return new
 
 
+async def _slack_settings(db: Session, integration: Integration, parsed: SlackSettings) -> dict:
+    """Check the Slack settings against the workspace (channels VoicePilot can post in) and the
+    client's own agents and numbers, and join the chosen public channels."""
+    if not parsed.channel:
+        raise HTTPException(422, "Choose the channel VoicePilot posts to.")
+    with _provider_errors(db, integration):
+        found = {c["id"]: c for c in await slack.channels(db, integration)}
+    new = parsed.model_dump()
+    chosen = {parsed.channel, parsed.alerts_channel, parsed.digest_channel, *parsed.routes.values()} - {""}
+    for cid in chosen:
+        c = found.get(cid)
+        if c is None:
+            raise HTTPException(422, "A chosen Slack channel wasn't found. It may be archived, or private without VoicePilot in it. Choose again.")
+        if c["private"] and not c["member"]:
+            raise HTTPException(422, f"VoicePilot isn't in #{c['name']}. Type /invite @VoicePilot in that channel, then save again.")
+    new["channel_name"] = found[parsed.channel]["name"]
+    new["agent_ids"] = _own_agents(db, integration, parsed.agent_ids)
+    if parsed.call_agent_id and not _own_agents(db, integration, [parsed.call_agent_id]):
+        new["call_agent_id"] = ""
+    line = db.get(PhoneLine, parsed.call_line_id) if parsed.call_line_id else None
+    if line is None or line.client_id != integration.client_id:
+        new["call_line_id"] = ""
+    if parsed.slash_calls and not (new["call_agent_id"] and new["call_line_id"]):
+        raise HTTPException(422, "Choose the agent and phone number for calls started from Slack.")
+    if (parsed.digest, parsed.digest_time) != ((integration.settings or {}).get("digest"), (integration.settings or {}).get("digest_time")):
+        new["digest_last"] = ""  # a new time today still posts today
+        if parsed.digest and now().astimezone(google.IST).strftime("%H:%M") >= parsed.digest_time:
+            new["digest_last"] = now().astimezone(google.IST).date().isoformat()  # starts tomorrow
+    for cid in chosen:
+        if not found[cid]["private"] and not found[cid]["member"]:
+            await slack.join(db, integration, cid)
+    integration.last_error = ""
+    return new
+
+
+@router.post("/api/integrations/{integration_id}/test")
+async def send_test(integration_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
+    """Slack: post a sample message to the chosen channel now."""
+    integration = _integration_or_404(db, integration_id, who)
+    if integration.provider != "slack":
+        raise HTTPException(400, "Only Slack can send a test message.")
+    try:
+        with _provider_errors(db, integration):
+            message = await slack.send_test(db, integration)
+    except LookupError as e:
+        raise HTTPException(422, str(e)) from e
+    return {"message": message, "integration": integration_out(integration)}
+
+
+async def _slack_body(request: Request) -> bytes:
+    body = await request.body()
+    if not slack.valid_signature(body, request.headers.get("x-slack-request-timestamp", ""), request.headers.get("x-slack-signature", "")):
+        raise HTTPException(401, "Invalid signature")
+    return body
+
+
+def _form(body: bytes) -> dict[str, str]:
+    return {k: v[0] for k, v in parse_qs(body.decode("utf-8", "replace")).items()}
+
+
+@router.post("/api/integrations/slack/interactive")
+async def slack_interactive(request: Request, db: Session = Depends(get_session)):
+    """Buttons on VoicePilot's Slack messages. Answered at once; the work happens right after."""
+    body = await _slack_body(request)
+    try:
+        payload = json.loads(_form(body).get("payload", "{}"))
+    except ValueError:
+        return Response(status_code=200)
+    if payload.get("type") != "block_actions":
+        return Response(status_code=200)
+    teams = {(payload.get("team") or {}).get("id", ""), (payload.get("enterprise") or {}).get("id", "") if payload.get("enterprise") else ""}
+    user = (payload.get("user") or {}).get("id", "")
+    channel = (payload.get("channel") or {}).get("id", "") or (payload.get("container") or {}).get("channel_id", "")
+    thread_ts = (payload.get("message") or {}).get("ts", "") or (payload.get("container") or {}).get("message_ts", "")
+    response_url = payload.get("response_url", "")
+    for action in payload.get("actions") or []:
+        action_id, value = action.get("action_id", ""), action.get("value", "")
+        if action_id == "vp_open" or not value:
+            continue  # a link button: Slack opens it
+        integration = _slack_owner(db, teams, action_id, value)
+        if integration is None:
+            await slack.respond(response_url, "This VoicePilot item isn't available any more.")
+            continue
+        if action_id == "vp_call_back":
+            slack.in_background(slack.call_back(integration.id, value, user, channel, thread_ts, response_url))
+        elif action_id == "vp_dnc":
+            slack.in_background(slack.mark_dnc(integration.id, value, user, channel, thread_ts, response_url))
+        elif action_id == "vp_call_lead":
+            slack.in_background(slack.call_lead(integration.id, value, user, response_url))
+    return Response(status_code=200)
+
+
+def _slack_owner(db: Session, teams: set[str], action_id: str, value: str) -> Integration | None:
+    """The connection the clicked item belongs to: same Slack workspace and same VoicePilot client."""
+    if action_id == "vp_call_back":
+        call = db.get(CallSession, value)
+        agent = db.get(Agent, call.agent_id) if call else None
+        client_id = agent.client_id if agent else None
+    else:
+        lead = db.get(Lead, value)
+        client_id = lead.client_id if lead else None
+    return next((i for i in slack.workspaces(db, teams) if i.client_id == client_id and i.status == "connected"), None)
+
+
+@router.post("/api/integrations/slack/commands")
+async def slack_command(request: Request, db: Session = Depends(get_session)):
+    """/voicepilot in Slack."""
+    form = _form(await _slack_body(request))
+    found = [i for i in slack.workspaces(db, {form.get("team_id", ""), form.get("enterprise_id", "")}) if i.status == "connected"]
+    if not found:
+        return {"response_type": "ephemeral", "text": "This Slack workspace isn't connected to VoicePilot any more. Connect it again from VoicePilot → Integrations."}
+    if len({i.client_id for i in found}) > 1:
+        return {"response_type": "ephemeral", "text": "This Slack workspace is connected to more than one VoicePilot account, so /voicepilot can't tell which one you mean. Disconnect it from the account you don't use."}
+    try:
+        return await slack.command(db, found[0], form.get("text", ""), form.get("user_id", ""), form.get("response_url", ""))
+    except Exception as e:
+        logger.warning(f"/voicepilot failed: {e!r}")
+        return {"response_type": "ephemeral", "text": "Something went wrong. Try again in a minute."}
+
+
+@router.post("/api/integrations/slack/events")
+async def slack_events(request: Request, db: Session = Depends(get_session)):
+    """Slack's Events API: the URL check, and VoicePilot being removed from a workspace."""
+    body = await _slack_body(request)
+    try:
+        data = json.loads(body or b"{}")
+    except ValueError:
+        return Response(status_code=200)
+    if data.get("type") == "url_verification":
+        return {"challenge": data.get("challenge", "")}
+    event = data.get("event") or {}
+    if data.get("type") == "event_callback" and event.get("type") in ("app_uninstalled", "tokens_revoked"):
+        if event.get("type") == "tokens_revoked" and not (event.get("tokens") or {}).get("bot"):
+            return Response(status_code=200)  # only someone's user token: the bot still works
+        slack.removed_from_workspace(db, {data.get("team_id", ""), data.get("enterprise_id") or ""})
+    return Response(status_code=200)
+
+
 @router.post("/api/integrations/hubspot/webhook", status_code=204)
 async def hubspot_webhook(request: Request, db: Session = Depends(get_session)):
     """HubSpot says contacts changed (webhook subscriptions on N3X's HubSpot app). Signed with the
@@ -515,6 +727,8 @@ async def options(integration_id: str, spreadsheet: str = "", tab: str = "", who
             return {"calendars": await google.calendars(db, integration)}
         if integration.provider == "calendly":
             return {"event_types": await calendly.event_types(db, integration)}
+        if integration.provider == "slack":
+            return await slack.options(db, integration)
         sid = google.spreadsheet_id(spreadsheet) if spreadsheet else integration.settings.get("spreadsheet_id")
         if not sid:
             return {"title": "", "tabs": [], "tab": "", "headers": []}
@@ -524,8 +738,8 @@ async def options(integration_id: str, spreadsheet: str = "", tab: str = "", who
 @router.post("/api/integrations/{integration_id}/sync")
 async def sync(integration_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
     integration = _integration_or_404(db, integration_id, who)
-    if integration.provider in ("google_calendar", "calendly"):
-        raise HTTPException(400, "Calendars don't import anything.")
+    if integration.provider in ("google_calendar", "calendly", "slack"):
+        raise HTTPException(400, f"{PROVIDERS[integration.provider]['name']} doesn't import anything.")
     try:
         result = await sync_now(db, integration)
     except ReconnectNeeded as e:
@@ -537,9 +751,19 @@ async def sync(integration_id: str, who: Principal = Depends(principal), db: Ses
 
 @router.get("/api/integrations/{integration_id}/activity")
 def activity(integration_id: str, who: Principal = Depends(principal), db: Session = Depends(get_session)):
-    """Recent write-backs (call results sent to the CRM or sheet)."""
+    """Recent write-backs (call results sent to the CRM or sheet) or Slack posts."""
     integration = _integration_or_404(db, integration_id, who)
     jobs = db.exec(select(SyncJob).where(SyncJob.integration_id == integration.id).order_by(SyncJob.created_at.desc()).limit(30)).all()
     leads = {x.id: x for x in db.exec(select(Lead).where(Lead.id.in_([j.lead_id for j in jobs]))).all()} if jobs else {}
-    return [{**j.model_dump(), "lead_name": display_name(leads[j.lead_id]) if j.lead_id in leads else "Deleted lead"} for j in jobs]
+    titles = {"campaign": "Campaign update", "alert": "Integration alert", "digest": "Daily summary"}
+
+    def title(j: SyncJob) -> str:
+        if j.lead_id in leads:
+            return display_name(leads[j.lead_id])
+        if j.kind in titles:
+            return titles[j.kind]
+        call = db.get(CallSession, j.call_id) if j.call_id else None
+        return call.phone_number if call and not j.lead_id else "Deleted lead"
+
+    return [{**{k: v for k, v in j.model_dump().items() if k != "progress"}, "lead_name": title(j)} for j in jobs]
 

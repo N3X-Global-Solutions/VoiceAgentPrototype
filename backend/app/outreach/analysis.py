@@ -1,6 +1,7 @@
 """After-call analysis: one AI-model request per answered call turns the transcript into a summary,
 an outcome, a callback time and the agent's capture fields. The result is saved on the call
-(call.analysis), copied to its lead and campaign entry, and later written back to the CRM."""
+(call.analysis), copied to its lead and campaign entry, later written back to the CRM, and posted to
+the client's Slack if connected."""
 
 import asyncio
 import json
@@ -69,7 +70,12 @@ async def analyze_call(call_id: str) -> None:
             return
         transcript = _transcript_text(call)
         if "Caller:" not in transcript:
-            return  # nobody spoke: nothing to analyse
+            if call.status == "completed":  # picked up, but nobody spoke
+                from app.integrations import slack
+
+                slack.notify_missed(db, call, final=not call.campaign_id)
+                db.commit()
+            return  # nothing to analyse
         cfg = AgentConfig.model_validate(agent.config)
         # The agent's own AI model first; if it refuses (e.g. a key without model access), the next one.
         providers = [p for p in dict.fromkeys([cfg.llm_provider, *catalog.providers_for("llm")]) if catalog.configured(p)]
@@ -86,7 +92,10 @@ async def analyze_call(call_id: str) -> None:
             if providers:
                 call.analysis = {"error": "The summary could not be generated.", "at": now().isoformat()}
                 db.add(call)
-                db.commit()
+            from app.integrations import slack
+
+            slack.notify_call(db, call)  # posted without a summary
+            db.commit()
             return
 
         outcome = str(raw.get("outcome", "")).strip().lower()
@@ -120,5 +129,8 @@ async def analyze_call(call_id: str) -> None:
             from app.integrations.sync import enqueue_write_back  # avoids an import cycle at load
 
             enqueue_write_back(db, lead, call.id, "call_result")
+        from app.integrations import slack  # avoids an import cycle at load
+
+        slack.notify_call(db, call)
         db.commit()
         logger.info(f"[{call_id}] analysed: {analysis['outcome']}")

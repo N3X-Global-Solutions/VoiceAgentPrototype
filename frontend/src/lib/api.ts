@@ -346,9 +346,9 @@ export type KnowledgeList = {
   limits: { prompt_chars: number; doc_chars: number; client_chars: number }
 }
 
-export type IntegrationProvider = 'zoho_crm' | 'hubspot' | 'salesforce' | 'google_sheets' | 'google_calendar' | 'calendly'
+export type IntegrationProvider = 'zoho_crm' | 'hubspot' | 'salesforce' | 'google_sheets' | 'google_calendar' | 'calendly' | 'slack'
 
-/** A client's connection to Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar or Calendly. Tokens never reach the browser. */
+/** A client's connection to Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar, Calendly or Slack. Tokens never reach the browser. */
 export type Integration = {
   id: string
   client_id: string
@@ -373,7 +373,7 @@ export type SyncActivity = {
   lead_id: string
   lead_name: string
   call_id: string
-  kind: 'call_result' | 'unreachable'
+  kind: 'call_result' | 'unreachable' | 'call' | 'missed' | 'campaign' | 'alert' | 'digest'
   status: 'pending' | 'done' | 'failed'
   attempts: number
   message: string
@@ -409,6 +409,14 @@ export type CalendarOptions = { calendars: { id: string; name: string; primary: 
 /** A Calendly event type; `problem` says why agents can't book it on a call (paid, required questions…). */
 export type CalendlyEventType = { uri: string; name: string; duration: number; scheduling_url: string; location: string; problem: string }
 export type CalendlyOptions = { event_types: CalendlyEventType[] }
+/** What the Slack settings screen offers. `problems`: lookups Slack refused (people, user groups). */
+export type SlackOptions = {
+  channels: { id: string; name: string; private: boolean; member: boolean }[]
+  people: { id: string; name: string; handle: string }[]
+  groups: { id: string; name: string; handle: string }[]
+  problems: string[]
+  team_url: string
+}
 
 export type KnowledgeInput = {
   kind: KnowledgeDoc['kind']
@@ -598,6 +606,8 @@ export const api = {
   syncIntegration: (id: string) => request<{ result: Integration['last_sync_result']; integration: Integration }>(`/api/integrations/${id}/sync`, { method: 'POST' }),
   integrationActivity: (id: string) => request<SyncActivity[]>(`/api/integrations/${id}/activity`),
   disconnectIntegration: (id: string) => request<void>(`/api/integrations/${id}`, { method: 'DELETE' }),
+  testIntegration: (id: string) => request<{ message: string; integration: Integration }>(`/api/integrations/${id}/test`, { method: 'POST' }),
+  call: (id: string) => request<CallSession>(`/api/calls/${encodeURIComponent(id)}`),
   calls: (agentId?: string, limit = 50) =>
     request<CallSession[]>(`/api/calls?limit=${limit}${agentId ? `&agent_id=${encodeURIComponent(agentId)}` : ''}`),
 }

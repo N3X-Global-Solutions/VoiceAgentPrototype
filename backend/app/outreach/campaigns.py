@@ -82,9 +82,18 @@ def create(db: Session, campaign: Campaign, sources: list[str], created_after: d
         lead.status = "queued"
         lead.updated_at = stamp
         db.add(lead)
+    if campaign.status == "running":
+        _slack(db, campaign, "started")
     db.commit()
     db.refresh(campaign)
     return campaign
+
+
+def _slack(db: Session, campaign: Campaign, event: str, reason: str = "") -> None:
+    """Tell the client's Slack (if connected) that the campaign started, paused or finished."""
+    from app.integrations import slack  # avoids an import cycle at load
+
+    slack.notify_campaign(db, campaign, event, reason)
 
 
 def add_arrivals(db: Session, campaign: Campaign) -> int:
@@ -174,6 +183,7 @@ def _pause(db: Session, campaign: Campaign, reason: str) -> None:
     campaign.status = "paused"
     campaign.last_error = reason[:500]
     db.add(campaign)
+    _slack(db, campaign, "paused", reason)
     db.commit()
     logger.warning(f"Campaign {campaign.id} paused: {reason}")
 
@@ -226,6 +236,7 @@ async def tick() -> None:
             if not campaign.start_at or aware(campaign.start_at) <= stamp:
                 campaign.status = "running"
                 db.add(campaign)
+                _slack(db, campaign, "started")
         db.commit()
 
         busy_total = db.exec(select(func.count()).select_from(CallSession).where(CallSession.campaign_id != "", CallSession.status.in_(("dialing", "active")))).one()
@@ -239,6 +250,7 @@ async def tick() -> None:
                 campaign.status = "completed"
                 campaign.finished_at = stamp
                 db.add(campaign)
+                _slack(db, campaign, "completed")
                 db.commit()
                 continue
             if not in_window(campaign, stamp):

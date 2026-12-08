@@ -11,11 +11,12 @@ import { HubSpotSettingsModal } from './HubSpotSettingsModal'
 import { HubSpotTokenModal } from './HubSpotTokenModal'
 import { SalesforceSettingsModal } from './SalesforceSettingsModal'
 import { SheetsSettingsModal } from './SheetsSettingsModal'
+import { SlackSettingsModal } from './SlackSettingsModal'
 import { ZohoSettingsModal } from './ZohoSettingsModal'
 
 type Key = IntegrationProvider
 
-// Official logos, in frontend/public/brands (Google, Zoho, Calendly, HubSpot, Salesforce marks).
+// Official logos, in frontend/public/brands (Google, Zoho, Calendly, HubSpot, Salesforce, Slack marks).
 const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: string; what: string; does: [string, string] }> = {
   zoho_crm: {
     name: 'Zoho CRM',
@@ -60,15 +61,24 @@ const BRAND: Record<Key, { name: string; logo: string; wide?: boolean; kind: str
     what: 'Let your agents book callers into your Calendly.',
     does: ['Agents offer your free Calendly times on the call', 'Calendly sends the caller the invite and reminders'],
   },
+  slack: {
+    name: 'Slack',
+    logo: '/brands/slack.svg',
+    kind: 'Team chat',
+    what: 'Get every call’s summary in Slack, and act on hot leads from there.',
+    does: ['Call summaries, hot-lead alerts, campaign updates and a daily summary in your channels', 'Call back or mark do not call from Slack, and use /voicepilot for stats and lookups'],
+  },
 }
 
 const GROUPS: { title: string; text: string; items: Key[] }[] = [
   { title: 'CRM', text: 'Bring your leads in and keep your CRM up to date after every call.', items: ['zoho_crm', 'hubspot', 'salesforce'] },
   { title: 'Sheets and scheduling', text: 'Use a sheet as your lead list, and let agents book meetings during calls.', items: ['google_sheets', 'google_calendar', 'calendly'] },
+  { title: 'Team chat', text: 'Keep your team in the loop on every call, and follow up without leaving Slack.', items: ['slack'] },
 ]
 
 const SOON: Key[] = [] // cards for integrations that are announced but not built yet
 const BOOKING: IntegrationProvider[] = ['google_calendar', 'calendly'] // nothing to import
+const NO_IMPORT: IntegrationProvider[] = [...BOOKING, 'slack']
 
 /** What a connected integration is doing right now, as label/value rows (and whether it needs setup). */
 function facts(i: Integration): { rows: [string, string][]; setup?: string } {
@@ -82,6 +92,13 @@ function facts(i: Integration): { rows: [string, string][]; setup?: string } {
   if (i.provider === 'calendly') {
     if (!s.event_type) return { rows, setup: 'Open Settings and choose the event type agents book callers into.' }
     rows.push(['Books', `${String(s.event_type_name ?? 'Event')} · ${s.duration ?? '–'} min`])
+    return { rows }
+  }
+  if (i.provider === 'slack') {
+    if (!s.channel) return { rows, setup: 'Open Settings and choose the channel VoicePilot posts to.' }
+    rows.push(['Posts to', `#${String(s.channel_name || s.channel)}`])
+    const extras = [s.post_answered !== false && 'call summaries', s.campaign_updates !== false && 'campaigns', s.digest === true && `daily at ${String(s.digest_time ?? '19:00')}`].filter(Boolean)
+    rows.push(['Sends', extras.join(', ') || 'Nothing (turned off in Settings)'])
     return { rows }
   }
   if (i.provider === 'google_sheets' && !s.spreadsheet_id) {
@@ -121,7 +138,7 @@ const scopeEffects = (scopes: string[]): string => {
   return parts.join(', ') || 'some features'
 }
 
-/** Client portal: connect Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar and Calendly. */
+/** Client portal: connect Zoho CRM, HubSpot, Salesforce, Google Sheets, Google Calendar, Calendly and Slack. */
 export function IntegrationsPage({ clients, notice, navigate }: { clients: Client[]; notice?: { ok: boolean; text: string }; navigate: Navigate }) {
   const client = clients[0] // client logins only: their own client
   const [cards, setCards] = useState<IntegrationCard[] | null>(null)
@@ -181,7 +198,11 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
   const disconnect = (i: Integration) => {
     const token = i.provider === 'hubspot' && (i.settings as Record<string, unknown>).auth === 'token'
     const extra = token ? '\n\nThe access token keeps working until you also delete the VoicePilot private app in HubSpot.' : ''
-    if (!confirm(`Disconnect ${BRAND[i.provider].name}? Leads already imported stay; nothing more is imported or written back.${extra}`)) return
+    const what =
+      i.provider === 'slack'
+        ? 'Disconnect Slack? VoicePilot is removed from your Slack workspace and stops posting there.'
+        : `Disconnect ${BRAND[i.provider].name}? Leads already imported stay; nothing more is imported or written back.${extra}`
+    if (!confirm(what)) return
     setOpen(null)
     void run(`off-${i.id}`, () => api.disconnectIntegration(i.id))
   }
@@ -308,15 +329,15 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
               <button className={`btn btn-sm ${info?.setup ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setOpen({ kind: 'settings', integration: i })}>
                 <Icon name="settings" size={14} /> Settings
               </button>
+              {!NO_IMPORT.includes(i.provider) && (
+                <button className="btn btn-ghost btn-sm" disabled={!!busy || !!info?.setup} onClick={() => void run(`sync-${i.id}`, () => api.syncIntegration(i.id))}>
+                  {busy === `sync-${i.id}` ? <Spinner /> : <Icon name="refresh" size={14} />} Sync now
+                </button>
+              )}
               {!BOOKING.includes(i.provider) && (
-                <>
-                  <button className="btn btn-ghost btn-sm" disabled={!!busy || !!info?.setup} onClick={() => void run(`sync-${i.id}`, () => api.syncIntegration(i.id))}>
-                    {busy === `sync-${i.id}` ? <Spinner /> : <Icon name="refresh" size={14} />} Sync now
-                  </button>
-                  <button className="btn btn-ghost btn-sm" onClick={() => setOpen({ kind: 'activity', integration: i })}>
-                    <Icon name="history" size={14} /> Activity
-                  </button>
-                </>
+                <button className="btn btn-ghost btn-sm" onClick={() => setOpen({ kind: 'activity', integration: i })}>
+                  <Icon name="history" size={14} /> Activity
+                </button>
               )}
             </>
           )}
@@ -369,7 +390,7 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
       {cards && cards.every((c) => !c.available && !c.token) && (
         <div className="card">
           <EmptyState icon="link" tone="gray" title="Integrations aren't set up on this server yet">
-            Your administrator needs to add the Zoho, HubSpot, Salesforce, Google and Calendly app keys to the server first.
+            Your administrator needs to add the Zoho, HubSpot, Salesforce, Google, Calendly and Slack app keys to the server first.
           </EmptyState>
         </div>
       )}
@@ -395,6 +416,9 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
       )}
       {open?.kind === 'settings' && open.integration.provider === 'salesforce' && (
         <SalesforceSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
+      )}
+      {open?.kind === 'settings' && open.integration.provider === 'slack' && (
+        <SlackSettingsModal integration={open.integration} client={client} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
       )}
       {open?.kind === 'settings' && open.integration.provider === 'google_sheets' && (
         <SheetsSettingsModal integration={open.integration} onClose={() => setOpen(null)} onSaved={reload} onDisconnect={() => disconnect(open.integration)} />
