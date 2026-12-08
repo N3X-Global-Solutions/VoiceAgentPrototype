@@ -160,6 +160,11 @@ def on_call_ended(db: Session, call: CallSession) -> None:
         lead.status = "no_answer"  # a manual call that wasn't answered
     lead.updated_at = stamp
     db.add(lead)
+    if not answered:
+        from app.integrations import slack  # avoids an import cycle at load
+
+        # Final when no more tries are coming: a manual call, or the campaign gave up.
+        slack.notify_missed(db, call, final=entry is None or entry.status == "unreachable")
 
 
 def mark_calling(db: Session, lead: Lead, call: CallSession) -> None:

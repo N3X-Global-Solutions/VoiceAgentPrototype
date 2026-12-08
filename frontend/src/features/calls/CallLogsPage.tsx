@@ -1,16 +1,45 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useSession } from '@/app/session'
 import { Icon } from '@/components/Icon'
 import { EmptyState, PageHead } from '@/components/ui'
-import type { Client } from '@/lib/api'
+import { api, type CallSession, type Client } from '@/lib/api'
+import { CallDetailsModal } from './CallDetailsModal'
 import { CallTable } from './CallTable'
 import { CHANNEL_LABEL, agentIndex, statusLabel, useCalls, type AgentRef } from './useCalls'
 
-/** Workspace-wide call logs with search and filters. */
-export function CallLogsPage({ clients, onOpenAgent }: { clients: Client[]; onOpenAgent: (ref: AgentRef) => void }) {
+/** Workspace-wide call logs with search and filters. callId: a call to open straight away (a link from Slack). */
+export function CallLogsPage({
+  clients,
+  callId,
+  onCloseCall,
+  onOpenAgent,
+}: {
+  clients: Client[]
+  callId?: string
+  onCloseCall?: () => void
+  onOpenAgent: (ref: AgentRef) => void
+}) {
   const { isAdmin } = useSession()
   const calls = useCalls(undefined, 0, 200, 10000)
   const agents = useMemo(() => agentIndex(clients), [clients])
+  const [linked, setLinked] = useState<CallSession | null>(null)
+  const [linkError, setLinkError] = useState('')
+
+  useEffect(() => {
+    if (!callId) return
+    let cancelled = false
+    api
+      .call(callId)
+      .then((c) => {
+        if (cancelled) return
+        setLinked(c)
+        setLinkError('')
+      })
+      .catch(() => !cancelled && setLinkError('That call wasn’t found. It may belong to another account.'))
+    return () => {
+      cancelled = true
+    }
+  }, [callId])
   const [query, setQuery] = useState('')
   const [channel, setChannel] = useState('')
   const [status, setStatus] = useState('')
@@ -33,6 +62,22 @@ export function CallLogsPage({ clients, onOpenAgent }: { clients: Client[]; onOp
         title="Call logs"
         description={isAdmin ? 'Every call across all agents, newest first (last 200), with transcripts, latency and cost.' : 'Every call with your agents, newest first, with transcripts and a summary of each conversation.'}
       />
+      {linkError && callId && (
+        <div className="banner tone-red">
+          <Icon name="alert" /> <span className="grow">{linkError}</span>
+        </div>
+      )}
+      {linked && linked.id === callId && (
+        <CallDetailsModal
+          call={linked}
+          agent={agents.get(linked.agent_id)}
+          onOpenAgent={onOpenAgent}
+          onClose={() => {
+            setLinked(null)
+            onCloseCall?.()
+          }}
+        />
+      )}
       <div className="card">
         <div className="table-toolbar">
           <div className="input-icon">

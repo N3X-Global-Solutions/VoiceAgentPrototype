@@ -15,7 +15,7 @@ export type View =
   | { page: 'campaigns'; campaignId?: string }
   | { page: 'knowledge' }
   | { page: 'integrations'; notice?: { ok: boolean; text: string } }
-  | { page: 'calls' }
+  | { page: 'calls'; callId?: string }
   | { page: 'usage' }
   | { page: 'settings' }
   | { page: 'new'; clientId?: string }
@@ -61,7 +61,8 @@ export function viewFromHash(hash = window.location.hash): View {
       // Back from a sign-in: #/integrations/connected/<provider> or #/integrations/failed/<message>
       return a === 'connected' || a === 'failed' ? { page: 'integrations', notice: { ok: a === 'connected', text: decodeURIComponent(b ?? '') } } : { page: 'integrations' }
     case 'calls':
-      return { page: 'calls' }
+      // #/calls/<id>: open that call (links in Slack messages)
+      return a ? { page: 'calls', callId: a } : { page: 'calls' }
     case 'usage':
       return { page: 'usage' }
     case 'settings':
@@ -81,6 +82,8 @@ export function hashFor(view: View): string {
       return view.campaignId ? `#/campaigns/${view.campaignId}` : '#/campaigns'
     case 'integrations':
       return '#/integrations'
+    case 'calls':
+      return view.callId ? `#/calls/${view.callId}` : '#/calls'
     case 'new':
       return view.clientId ? `#/agents/new/${view.clientId}` : '#/agents/new'
     case 'agent':

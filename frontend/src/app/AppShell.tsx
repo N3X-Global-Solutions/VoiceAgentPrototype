@@ -235,7 +235,14 @@ export function AppShell({ onSignOut }: { onSignOut: () => void }) {
       />
     )
   } else if (view.page === 'calls') {
-    content = <CallLogsPage clients={list} onOpenAgent={(r) => navigate({ page: 'agent', clientId: r.clientId, agentId: r.agentId, tab: 'logs' })} />
+    content = (
+      <CallLogsPage
+        clients={list}
+        callId={view.callId}
+        onCloseCall={() => navigate({ page: 'calls' }, { replace: true })}
+        onOpenAgent={(r) => navigate({ page: 'agent', clientId: r.clientId, agentId: r.agentId, tab: 'logs' })}
+      />
+    )
   } else if (view.page === 'usage') {
     content = <UsagePage onCreditsChanged={() => void reload()} />
   } else if (view.page === 'settings') {

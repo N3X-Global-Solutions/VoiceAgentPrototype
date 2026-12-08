@@ -1,0 +1,48 @@
+# VoicePilot's Slack app. Create it at https://api.slack.com/apps → Create New App → From an app
+# manifest → pick a workspace → paste this. If the app runs on another address, replace
+# voicepilot.n3xglobalsolutions.com below first (Slack needs https).
+# Then: Basic Information → App Credentials → put Client ID, Client Secret and Signing Secret in .env
+# (SLACK_CLIENT_ID, SLACK_CLIENT_SECRET, SLACK_SIGNING_SECRET). For clients' own workspaces, turn on
+# Manage Distribution → Activate Public Distribution.
+# The bot scopes must match PROVIDERS["slack"] in backend/app/integrations/oauth.py.
+display_information:
+  name: VoicePilot
+  description: AI phone call summaries, hot-lead alerts and call-backs in Slack.
+  long_description: VoicePilot posts a summary of every AI phone call to your channels, with the outcome, what the caller said and the details the agent captured. Hot leads mention the right people, and anyone can call back or mark do-not-call from the message. Campaign updates, integration alerts and a daily summary keep the team in the loop, and /voicepilot gives call stats, lead lookups and starts calls.
+  background_color: "#1f2a30"
+features:
+  bot_user:
+    display_name: VoicePilot
+    always_online: true
+  slash_commands:
+    - command: /voicepilot
+      url: https://voicepilot.n3xglobalsolutions.com/api/integrations/slack/commands
+      description: Call stats, lead lookups, campaigns and calls
+      usage_hint: "stats | lead <phone or name> | campaigns | call <phone> [name]"
+      should_escape: false
+oauth_config:
+  redirect_urls:
+    - https://voicepilot.n3xglobalsolutions.com/api/integrations/slack/callback
+  scopes:
+    bot:
+      - chat:write
+      - chat:write.public
+      - channels:read
+      - groups:read
+      - channels:join
+      - im:write
+      - users:read
+      - usergroups:read
+      - commands
+settings:
+  event_subscriptions:
+    request_url: https://voicepilot.n3xglobalsolutions.com/api/integrations/slack/events
+    bot_events:
+      - app_uninstalled
+      - tokens_revoked
+  interactivity:
+    is_enabled: true
+    request_url: https://voicepilot.n3xglobalsolutions.com/api/integrations/slack/interactive
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

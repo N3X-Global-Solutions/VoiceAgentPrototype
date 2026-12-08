@@ -1,8 +1,9 @@
 """The integrations background job (started in app.main), every TICK_SECS:
 - imports from each connected Zoho CRM, HubSpot, Salesforce and Google Sheet every SYNC_INTERVAL_SECS
   (and HubSpot about 30 s after one of its webhooks says something changed);
-- runs due write-back jobs (call results to Zoho / HubSpot / Salesforce / the sheet), retrying
-  failures a few times.
+- runs due write-back jobs (call results to Zoho / HubSpot / Salesforce / the sheet) and Slack posts,
+  retrying failures a few times;
+- queues each Slack workspace's daily summary when its time comes.
 
 enqueue_write_back() is called when a call's analysis is ready, and when a campaign gives up on a
 lead. Jobs live in the database (SyncJob), so they survive restarts and provider outages.
@@ -16,9 +17,9 @@ from sqlmodel import Session, select
 
 from app.core import config
 from app.core.db import CallSession, Integration, Lead, SyncJob, engine
-from app.integrations import google, hubspot, salesforce, zoho
-from app.integrations.oauth import ReconnectNeeded
-from app.outreach.leads import aware, now
+from app.integrations import google, hubspot, salesforce, slack, zoho
+from app.integrations.oauth import PROVIDERS, ReconnectNeeded
+from app.outreach.leads import aware, display_name, now
 
 TICK_SECS = 20
 RETRY_DELAYS = (60, 300, 1800)  # then the job is marked failed
@@ -66,6 +67,7 @@ def _fail_connection(db: Session, integration: Integration, message: str) -> Non
     integration.status = "error"
     integration.last_error = message[:500]
     db.add(integration)
+    slack.notify_alert(db, integration.client_id, integration, message)
     db.commit()
 
 
@@ -109,9 +111,11 @@ async def run_job(db: Session, job: SyncJob) -> None:
     job.updated_at = now()
     progress = dict(job.progress or {})
     try:
-        if integration is None or lead is None:
+        if integration is not None and integration.provider == "slack":
+            message = await slack.deliver(db, integration, job, progress)
+        elif integration is None or lead is None:
             raise LookupError("The connection or the lead was removed.")
-        if integration.provider == "hubspot":
+        elif integration.provider == "hubspot":
             message = await hubspot.write_back(db, integration, lead, call, job.kind, progress)
         elif integration.provider == "salesforce":
             message = await salesforce.write_back(db, integration, lead, call, job.kind, progress)
@@ -133,6 +137,10 @@ async def run_job(db: Session, job: SyncJob) -> None:
         logger.warning(f"Write-back {job.id} attempt {job.attempts} failed: {e}")
     job.progress = progress  # steps that succeeded aren't repeated on a retry
     db.add(job)
+    if job.status == "failed" and integration is not None and integration.provider != "slack" and integration.status == "connected":
+        name = PROVIDERS[integration.provider]["name"]
+        who = display_name(lead) if lead is not None else "a lead"
+        slack.notify_alert(db, integration.client_id, integration, f"A call result for {who} couldn't be sent to {name}: {job.message}")
     db.commit()
 
 
@@ -146,6 +154,7 @@ async def tick() -> None:
                     await sync_now(db, integration)
                 except Exception as e:
                     logger.warning(f"{integration.provider} sync failed for client {integration.client_id}: {e}")
+        slack.queue_digests(db)
         jobs = db.exec(select(SyncJob).where(SyncJob.status == "pending").order_by(SyncJob.next_at).limit(20)).all()
         for job in jobs:
             if aware(job.next_at) <= stamp:
