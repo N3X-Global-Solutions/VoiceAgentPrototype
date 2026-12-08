@@ -1,7 +1,8 @@
 """End-to-end test of a real voice agent, driven by synthetic caller speech.
 
 What it does (against a running backend, with a real SARVAM_API_KEY):
-  1. Creates a test client + agent with an HTTP tool (served by a local mock) and end_call.
+  1. Creates a test client + agent, and a custom tool for it (served by a local mock).
+     The mock runs on localhost, so start the backend with ALLOW_PRIVATE_TOOL_URLS=true.
   2. Text chat: 2 turns through the LLM.
   3. Browser call over WebRTC: speaks 3 caller lines generated with Sarvam TTS.
   4. Phone call over the telephony WebSocket (Exotel wire format, 8 kHz): same 3 lines.
@@ -64,16 +65,21 @@ AGENT_CONFIG = {
     "language": "en-IN",
     "voice": "ishita_en_customer",
     "max_call_seconds": 120,
-    "tools": [
-        {
-            "name": "check_order_status",
-            "description": "Look up the delivery status of an order by its order number.",
-            "method": "POST",
-            "url": f"http://127.0.0.1:{TOOL_PORT}/order-status",
-            "parameters": {"order_id": {"type": "string", "description": "Order number, digits only"}},
-            "required": ["order_id"],
-        }
-    ],
+}
+
+# Custom tools live on the client (Integrations page), with the agents that may use them.
+TOOL = {
+    "name": "check_order_status",
+    "description": "Look up the delivery status of an order by its order number.",
+    "method": "POST",
+    "url": f"http://127.0.0.1:{TOOL_PORT}/order-status",
+    "headers": [],
+    "parameters": [{"name": "order_id", "type": "string", "description": "Order number, digits only", "required": True, "enum": []}],
+    "timeout_secs": 10,
+    "wait_message": "",
+    "enabled": True,
+    "all_agents": True,
+    "agent_ids": [],
 }
 
 tool_calls: list[dict] = []
@@ -467,6 +473,9 @@ async def main():
         ).json()
         agent_id = created["agents"][0]["id"]
         print(f"Created client {created['id']} with agent {agent_id}")
+        tool = await client.post(f"{args.base}/api/clients/{created['id']}/tools", json=TOOL)
+        if tool.status_code != 200:
+            sys.exit(f"Couldn't add the test tool ({tool.status_code}: {tool.text[:200]}). Start the backend with ALLOW_PRIVATE_TOOL_URLS=true.")
 
         checks: list[tuple[str, bool]] = [("client + agent created together", bool(agent_id))]
         total_cost = 0.0

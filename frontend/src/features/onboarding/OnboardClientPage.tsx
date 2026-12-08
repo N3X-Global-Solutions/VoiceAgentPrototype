@@ -21,7 +21,7 @@ const STEPS: { id: StepId; title: string; sub: string; icon: IconName }[] = [
   { id: 'review', title: 'Review', sub: 'Check and create', icon: 'check' },
 ]
 
-// The onboarding agent tabs: the rest (transcription, behaviour, tools) is tuned on the agent page.
+// The onboarding agent tabs: the rest (transcription, behaviour) is tuned on the agent page; tools live on the client's Integrations page.
 const AGENT_TABS: TabItem<ConfigTab>[] = CONFIG_TABS.filter((t) => t.id === 'prompt' || t.id === 'providers' || t.id === 'voice')
 const NEW_AGENT = '__new_agent__'
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
@@ -203,7 +203,7 @@ function Wizard({ clients, catalog, health, navigate, onCreated, onAgain }: Prop
               <IconChip icon="bot" tone="brand" />
               <div className="grow">
                 <h3>First agent</h3>
-                <p>What the agent says and how it sounds. Transcription, behaviour and tools can be tuned later on the agent's page, by you or the client.</p>
+                <p>What the agent says and how it sounds. Transcription and behaviour can be tuned later on the agent's page, by you or the client. The client adds tools on their Integrations page.</p>
               </div>
             </header>
             <div className="section-body single">

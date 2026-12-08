@@ -21,7 +21,8 @@ export type View =
   | { page: 'new'; clientId?: string }
   | { page: 'agent'; clientId: string; agentId: string; tab: AgentTab }
 
-const AGENT_TABS: AgentTab[] = ['prompt', 'providers', 'voice', 'speech', 'call', 'tools', 'logs']
+// Old links to the removed Tools tab (#/agents/<client>/<agent>/tools) open the Prompt tab.
+const AGENT_TABS: AgentTab[] = ['prompt', 'providers', 'voice', 'speech', 'call', 'logs']
 
 // Pages only one kind of account has. The server enforces the same split on every request.
 const ADMIN_ONLY: View['page'][] = ['clients', 'onboard', 'usage']

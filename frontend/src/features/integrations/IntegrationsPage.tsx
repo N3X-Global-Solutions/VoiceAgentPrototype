@@ -2,7 +2,17 @@ import { useEffect, useState, type ReactNode } from 'react'
 import type { Navigate } from '@/app/routes'
 import { Icon } from '@/components/Icon'
 import { Badge, EmptyState, PageHead, Spinner } from '@/components/ui'
-import { api, type Client, type Integration, type IntegrationCard, type IntegrationProvider } from '@/lib/api'
+import {
+  api,
+  type Client,
+  type CustomTool,
+  type IncomingWebhook,
+  type Integration,
+  type IntegrationCard,
+  type IntegrationProvider,
+  type OutgoingWebhook,
+  type WebhookList,
+} from '@/lib/api'
 import { timeAgo } from '@/lib/format'
 import { ActivityModal } from './ActivityModal'
 import { BitrixConnectModal } from './BitrixConnectModal'
@@ -15,6 +25,11 @@ import { SalesforceSettingsModal } from './SalesforceSettingsModal'
 import { SheetsSettingsModal } from './SheetsSettingsModal'
 import { SlackSettingsModal } from './SlackSettingsModal'
 import { ZohoSettingsModal } from './ZohoSettingsModal'
+import { IncomingModal } from './custom/IncomingModal'
+import { OutgoingModal } from './custom/OutgoingModal'
+import { ToolModal } from './custom/ToolModal'
+import { ToolsModal } from './custom/ToolsModal'
+import { WebhooksModal, type WebhookTab } from './custom/WebhooksModal'
 
 type Key = IntegrationProvider
 
@@ -151,8 +166,205 @@ const scopeEffects = (scopes: string[]): string => {
   return parts.join(', ') || 'some features'
 }
 
-/** Client portal: connect Zoho CRM, HubSpot, Salesforce, Bitrix24, Google Sheets, Google Calendar, Calendly and Slack. */
-export function IntegrationsPage({ clients, notice, navigate }: { clients: Client[]; notice?: { ok: boolean; text: string }; navigate: Navigate }) {
+const latest = (dates: (string | null)[]) => dates.filter((d): d is string => !!d).sort().at(-1) ?? null
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+
+type Editing = { kind: 'tool'; tool: CustomTool | null } | { kind: 'incoming'; hook: IncomingWebhook | null } | { kind: 'outgoing'; hook: OutgoingWebhook | null }
+
+/** The Custom tools card: the client's own APIs that agents call during calls. */
+function ToolsCard({ client, tools, onManage, onAdd }: { client: Client; tools: CustomTool[] | null; onManage: () => void; onAdd: () => void }) {
+  const on = tools?.filter((t) => t.enabled) ?? []
+  const failing = on.filter((t) => t.last_status === 'error')
+  const agents = client.agents.filter((a) => on.some((t) => t.all_agents || t.agent_ids.includes(a.id))).length
+  const used = latest(on.map((t) => t.last_used_at))
+  const state = !tools?.length ? 'off' : failing.length ? 'attention' : 'connected'
+  return (
+    <article className={`int-card ${state}`}>
+      <header className="int-head">
+        <span className="int-logo icon">
+          <Icon name="wrench" size={24} />
+        </span>
+        <div className="int-title">
+          <h3>Custom tools</h3>
+          <span>Your own APIs</span>
+        </div>
+        {state === 'connected' && (
+          <Badge tone="green" dot>
+            {on.length} on
+          </Badge>
+        )}
+        {state === 'attention' && (
+          <Badge tone="red" dot>
+            Needs attention
+          </Badge>
+        )}
+      </header>
+      <p className="int-desc">Let agents look things up or make changes in your systems during a call, like an order’s status or a booking.</p>
+      <div className="int-body">
+        {tools?.length ? (
+          <>
+            <dl className="int-facts">
+              <div>
+                <dt>Tools</dt>
+                <dd>
+                  {plural(on.length, 'tool')} on{tools.length > on.length ? `, ${tools.length - on.length} off` : ''}
+                </dd>
+              </div>
+              <div>
+                <dt>Used by</dt>
+                <dd>{on.some((t) => t.all_agents) ? 'All agents' : plural(agents, 'agent')}</dd>
+              </div>
+              <div>
+                <dt>Last used</dt>
+                <dd>{used ? timeAgo(used) : 'Not used on a call yet'}</dd>
+              </div>
+            </dl>
+            {failing.length > 0 && (
+              <p className="int-note tone-red">
+                {failing.length === 1 ? (
+                  <>
+                    <code>{failing[0].name}</code> didn’t work last time: {failing[0].last_error || 'open it to see why.'}
+                  </>
+                ) : (
+                  `${failing.length} tools didn’t work last time. Open Manage to see why.`
+                )}
+              </p>
+            )}
+          </>
+        ) : (
+          <ul className="int-does">
+            <li>
+              <Icon name="check" size={14} />
+              Point a tool at any web API, with the details the agent should collect
+            </li>
+            <li>
+              <Icon name="check" size={14} />
+              Choose which agents can use it, and try it before a call does
+            </li>
+          </ul>
+        )}
+      </div>
+      <footer className="int-foot">
+        {tools?.length ? (
+          <>
+            <button className="btn btn-secondary btn-sm" onClick={onManage}>
+              <Icon name="settings" size={14} /> Manage
+            </button>
+            <button className="btn btn-ghost btn-sm" onClick={onAdd}>
+              <Icon name="plus" size={14} /> Add a tool
+            </button>
+          </>
+        ) : (
+          <button className="btn btn-primary" disabled={!tools} onClick={onAdd}>
+            <Icon name="plus" size={15} /> Add a tool
+          </button>
+        )}
+      </footer>
+    </article>
+  )
+}
+
+/** The Webhooks card: URLs that bring leads in, and URLs VoicePilot sends call events to. */
+function WebhooksCard({ list, onManage, onAdd }: { list: WebhookList | null; onManage: (tab: WebhookTab) => void; onAdd: (tab: WebhookTab) => void }) {
+  const incoming = list?.incoming ?? []
+  const outgoing = list?.outgoing ?? []
+  const any = incoming.length + outgoing.length > 0
+  const failingOut = outgoing.filter((h) => h.enabled && h.last_status === 'error')
+  const failingIn = incoming.filter((h) => h.enabled && !!h.last_error)
+  const state = !any ? 'off' : failingOut.length || failingIn.length ? 'attention' : 'connected'
+  const sent = latest(outgoing.map((h) => h.last_delivery_at))
+  const leads = incoming.reduce((n, h) => n + h.leads_added, 0)
+  return (
+    <article className={`int-card ${state}`}>
+      <header className="int-head">
+        <span className="int-logo icon">
+          <Icon name="zap" size={24} />
+        </span>
+        <div className="int-title">
+          <h3>Webhooks</h3>
+          <span>Zapier, Make, n8n or your server</span>
+        </div>
+        {state === 'connected' && (
+          <Badge tone="green" dot>
+            Connected
+          </Badge>
+        )}
+        {state === 'attention' && (
+          <Badge tone="red" dot>
+            Needs attention
+          </Badge>
+        )}
+      </header>
+      <p className="int-desc">Bring leads in from any form or app, and send every call’s result to any app.</p>
+      <div className="int-body">
+        {any ? (
+          <>
+            <dl className="int-facts">
+              <div>
+                <dt>Leads in</dt>
+                <dd>{incoming.length ? `${plural(incoming.length, 'URL')} · ${plural(leads, 'lead')} added` : 'Not set up'}</dd>
+              </div>
+              <div>
+                <dt>Events out</dt>
+                <dd>{outgoing.length ? `${plural(outgoing.length, 'URL')}${sent ? ` · sent ${timeAgo(sent)}` : ' · nothing sent yet'}` : 'Not set up'}</dd>
+              </div>
+            </dl>
+            {failingOut.length > 0 && (
+              <p className="int-note tone-red">
+                {failingOut[0].name}: {failingOut[0].last_error || 'events aren’t being delivered.'} We keep retrying for about 10 hours.
+              </p>
+            )}
+            {failingOut.length === 0 && failingIn.length > 0 && (
+              <p className="int-note tone-amber">
+                {failingIn[0].name}: the last request was refused. {failingIn[0].last_error}
+              </p>
+            )}
+          </>
+        ) : (
+          <ul className="int-does">
+            <li>
+              <Icon name="check" size={14} />
+              Leads in: a private URL your forms or apps post new leads to
+            </li>
+            <li>
+              <Icon name="check" size={14} />
+              Events out: finished calls, missed calls and bookings sent to your URL, signed
+            </li>
+          </ul>
+        )}
+      </div>
+      <footer className="int-foot">
+        {any ? (
+          <button className="btn btn-secondary btn-sm" onClick={() => onManage(failingOut.length || !incoming.length ? 'outgoing' : 'incoming')}>
+            <Icon name="settings" size={14} /> Manage
+          </button>
+        ) : (
+          <>
+            <button className="btn btn-primary btn-sm" disabled={!list} onClick={() => onAdd('incoming')}>
+              <Icon name="inbound" size={14} /> Leads in
+            </button>
+            <button className="btn btn-secondary btn-sm" disabled={!list} onClick={() => onAdd('outgoing')}>
+              <Icon name="outbound" size={14} /> Events out
+            </button>
+          </>
+        )}
+      </footer>
+    </article>
+  )
+}
+
+/** Client portal: connect Zoho CRM, HubSpot, Salesforce, Bitrix24, Google Sheets, Google Calendar, Calendly and Slack, or any app with custom tools and webhooks. */
+export function IntegrationsPage({
+  clients,
+  notice,
+  navigate,
+  onToolsChanged,
+}: {
+  clients: Client[]
+  notice?: { ok: boolean; text: string }
+  navigate: Navigate
+  onToolsChanged?: () => void // the agents' tool badges come with the client list
+}) {
   const client = clients[0] // client logins only: their own client
   const [cards, setCards] = useState<IntegrationCard[] | null>(null)
   const [error, setError] = useState('')
@@ -161,6 +373,11 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
   const [pasting, setPasting] = useState<'new' | 'renew' | null>(null) // HubSpot access token modal
   const [bitrix, setBitrix] = useState<'new' | 'renew' | null>(null) // Bitrix24 webhook URL modal
   const [banner, setBanner] = useState(notice)
+  const [tools, setTools] = useState<CustomTool[] | null>(null)
+  const [hooks, setHooks] = useState<WebhookList | null>(null)
+  const [list, setList] = useState<'tools' | 'webhooks' | null>(null) // the Manage list behind an editor
+  const [hookTab, setHookTab] = useState<WebhookTab>('incoming')
+  const [editing, setEditing] = useState<Editing | null>(null)
   const [tick, setTick] = useState(0)
   const reload = () => setTick((n) => n + 1)
   const clientId = client?.id
@@ -168,7 +385,8 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
   useEffect(() => {
     if (!clientId) return
     let cancelled = false
-    const load = () =>
+    const fail = (e: unknown) => !cancelled && setError(e instanceof Error ? e.message : String(e))
+    const load = () => {
       api
         .integrations(clientId)
         .then((r) => {
@@ -176,8 +394,17 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
           setCards(r)
           setError('')
         })
-        .catch((e) => !cancelled && setError(e instanceof Error ? e.message : String(e)))
-    void load()
+        .catch(fail)
+      api
+        .customTools(clientId)
+        .then((r) => !cancelled && setTools(r))
+        .catch(fail)
+      api
+        .webhooks(clientId)
+        .then((r) => !cancelled && setHooks(r))
+        .catch(fail)
+    }
+    load()
     const t = setInterval(load, 15000) // first import after connecting, sync status
     return () => {
       cancelled = true
@@ -384,7 +611,7 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
       <PageHead
         eyebrow="Connect"
         title="Integrations"
-        description="Connect the tools you already use. Leads flow in from your CRM or sheet, results flow back after every call, and agents can book into your calendar."
+        description="Connect the tools you already use. Leads flow in from your CRM or sheet, results flow back after every call, and agents can book into your calendar. For any other app, use custom tools and webhooks."
       />
 
       {banner && (
@@ -420,10 +647,33 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
         ))
       )}
 
+      {cards && (
+        <section className="int-group">
+          <div className="int-group-head">
+            <h2>Any other app</h2>
+            <p>Connect your own systems: give agents tools that call your APIs, and move leads and call results with webhooks.</p>
+          </div>
+          <div className="int-grid">
+            <ToolsCard client={client} tools={tools} onManage={() => setList('tools')} onAdd={() => setEditing({ kind: 'tool', tool: null })} />
+            <WebhooksCard
+              list={hooks}
+              onManage={(tab) => {
+                setHookTab(tab)
+                setList('webhooks')
+              }}
+              onAdd={(tab) => {
+                setHookTab(tab)
+                setEditing(tab === 'incoming' ? { kind: 'incoming', hook: null } : { kind: 'outgoing', hook: null })
+              }}
+            />
+          </div>
+        </section>
+      )}
+
       {cards && cards.every((c) => !c.available && !c.token && !c.webhook) && (
         <div className="card">
-          <EmptyState icon="link" tone="gray" title="Integrations aren't set up on this server yet">
-            Your administrator needs to add the Zoho, HubSpot, Salesforce, Google, Calendly and Slack app keys to the server first.
+          <EmptyState icon="link" tone="gray" title="App sign-ins aren't set up on this server yet">
+            Your administrator needs to add the Zoho, HubSpot, Salesforce, Google, Calendly and Slack app keys to the server first. Custom tools and webhooks work without them.
           </EmptyState>
         </div>
       )}
@@ -461,6 +711,40 @@ export function IntegrationsPage({ clients, notice, navigate }: { clients: Clien
           onSaved={reload}
           onDisconnect={() => disconnect(open.integration)}
           onNewWebhook={() => setBitrix('renew')}
+        />
+      )}
+      {list === 'tools' && tools && <ToolsModal client={client} tools={tools} onClose={() => setList(null)} onOpen={(tool) => setEditing({ kind: 'tool', tool })} />}
+      {list === 'webhooks' && hooks && (
+        <WebhooksModal
+          client={client}
+          list={hooks}
+          tab={hookTab}
+          onTab={setHookTab}
+          onClose={() => setList(null)}
+          onOpenIncoming={(hook) => setEditing({ kind: 'incoming', hook })}
+          onOpenOutgoing={(hook) => setEditing({ kind: 'outgoing', hook })}
+        />
+      )}
+      {editing?.kind === 'tool' && (
+        <ToolModal
+          client={client}
+          tool={editing.tool}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            reload()
+            onToolsChanged?.()
+          }}
+        />
+      )}
+      {editing?.kind === 'incoming' && <IncomingModal clientId={client.id} hook={editing.hook} onClose={() => setEditing(null)} onSaved={reload} />}
+      {editing?.kind === 'outgoing' && hooks && (
+        <OutgoingModal
+          client={client}
+          hook={editing.hook}
+          events={hooks.events}
+          defaultEvents={hooks.default_events}
+          onClose={() => setEditing(null)}
+          onSaved={reload}
         />
       )}
       {open?.kind === 'activity' && <ActivityModal integration={open.integration} onClose={() => setOpen(null)} />}

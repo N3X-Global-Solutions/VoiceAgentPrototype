@@ -11,4 +11,6 @@ slack     Slack: call summaries, hot-lead alerts, campaign updates, buttons and 
 google    Google Sheets and Calendar APIs
 calendly  Calendly API: event types, free times, booking
 sync      the background job: imports every few minutes, and the write-back queue
+webhooks  any app: leads in through a URL with a secret token; events out, signed, with retries
+custom_tools  the client's own APIs that agents call during calls (e.g. order status)
 """

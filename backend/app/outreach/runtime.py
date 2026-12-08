@@ -1,6 +1,7 @@
 """What an agent knows on a particular call: its config with the lead's {{variables}} filled in, a
-note about who it's talking to, its knowledge base and built-in tools (knowledge search, calendar).
-Used by voice calls and the chat test."""
+note about who it's talking to, its knowledge base, its built-in tools (knowledge search, calendar)
+and the client's custom tools it may use (Integrations → Custom tools). Used by voice calls and the
+chat test."""
 
 from dataclasses import dataclass
 
@@ -8,6 +9,7 @@ from sqlmodel import Session
 
 from app.agents.models import AgentConfig
 from app.core.db import Agent, Lead
+from app.integrations.custom_tools import call_tools
 from app.outreach.builtin_tools import BuiltinTool, builtin_tools
 from app.outreach.knowledge import knowledge_for, docs_for_agent
 from app.outreach.leads import lead_variables, render
@@ -19,7 +21,7 @@ _RENDERED = ("greeting", "instructions", "goodbye_message", "nudge_message", "re
 class CallSetup:
     cfg: AgentConfig  # with {{variables}} filled in
     system_prompt: str
-    tools: list[BuiltinTool]  # knowledge-base search, calendar booking...
+    tools: list[BuiltinTool]  # knowledge-base search, calendar booking, the client's custom tools
 
 
 def _about(lead: Lead, direction: str) -> str:
@@ -39,7 +41,7 @@ def _about(lead: Lead, direction: str) -> str:
     )
 
 
-def prepare_call(db: Session, agent: Agent, cfg: AgentConfig, lead: Lead | None = None, direction: str = "inbound") -> CallSetup:
+def prepare_call(db: Session, agent: Agent, cfg: AgentConfig, lead: Lead | None = None, direction: str = "inbound", call_id: str = "") -> CallSetup:
     values = lead_variables(lead)
     cfg = cfg.model_copy(update={k: render(getattr(cfg, k), values) for k in _RENDERED})
     sections = [cfg.system_prompt()]
@@ -48,8 +50,8 @@ def prepare_call(db: Session, agent: Agent, cfg: AgentConfig, lead: Lead | None 
     knowledge = knowledge_for(docs_for_agent(db, agent))
     if knowledge.prompt:
         sections.append(knowledge.prompt)
-    tools, tool_prompts = builtin_tools(db, agent, lead, knowledge.search_docs)
-    # A tool the client defined with the same name wins over ours.
-    tools = [t for t in tools if t.name not in {x.name for x in cfg.tools}]
+    tools, tool_prompts = builtin_tools(db, agent, lead, knowledge.search_docs, call_id)
+    # Custom tool names can't be the built-in ones (checked when a tool is saved).
+    tools += call_tools(db, agent, lead, call_id)
     sections += tool_prompts
     return CallSetup(cfg=cfg, system_prompt="\n\n".join(sections), tools=tools)

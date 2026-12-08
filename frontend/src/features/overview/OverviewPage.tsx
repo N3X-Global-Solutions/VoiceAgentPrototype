@@ -96,7 +96,7 @@ export function OverviewPage({
               </button>
             }
           >
-            Each agent has its own prompt, language, voice and tools. Test it in the browser in seconds.
+            Each agent has its own prompt, language and voice. Test it in the browser in seconds.
           </EmptyState>
         </div>
       </>

@@ -207,7 +207,7 @@ export function AppShell({ onSignOut }: { onSignOut: () => void }) {
   } else if (view.page === 'campaigns') {
     content = <CampaignsPage key={view.campaignId ?? 'list'} clients={list} navigate={navigate} campaignId={view.campaignId} />
   } else if (view.page === 'integrations') {
-    content = <IntegrationsPage clients={list} notice={view.notice} navigate={navigate} />
+    content = <IntegrationsPage clients={list} notice={view.notice} navigate={navigate} onToolsChanged={reload} />
   } else if (view.page === 'knowledge') {
     content = <KnowledgePage clients={list} />
   } else if (view.page === 'numbers') {

@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from app.agents.models import LANGUAGES, SCRIPTS, AgentConfig
-from app.agents.tools import openai_tools, run_http_tool
+from app.agents.tools import openai_tools
 from app.api.deps import agent_or_404
 from app.core.db import get_session
 from app.core.security import Principal, principal
@@ -52,12 +52,11 @@ async def chat(agent_id: str, body: ChatIn, who: Principal = Depends(principal),
         *history,
     ]
     tools = openai_tools(cfg)
-    builtins = {t.name: t for t in setup.tools}  # knowledge-base search, calendar booking...
+    builtins = {t.name: t for t in setup.tools}  # knowledge-base search, calendar booking, custom tools
     tools += [
         {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": {"type": "object", "properties": t.parameters, "required": t.required}}}
         for t in setup.tools
     ]
-    tools_by_name = {t.name: t for t in cfg.tools}
     first_new = len(messages)  # what this turn adds is returned, so the next turn keeps tool results
     tool_log: list[dict] = []
     cost = 0.0
@@ -84,8 +83,6 @@ async def chat(agent_id: str, body: ChatIn, who: Principal = Depends(principal),
                 if name == "end_call":
                     ended = True
                     result = {"status": "ending call"}
-                elif name in tools_by_name:
-                    result = await run_http_tool(tools_by_name[name], args)
                 elif name in builtins:
                     result = await builtins[name].run(args)
                 else:

@@ -15,7 +15,25 @@ from sqlmodel import Session, select
 from app.agents.models import AgentConfig
 from app.api.deps import agent_or_404, agent_out, client_or_404, client_payload
 from app.core import accounts
-from app.core.db import Agent, CallSession, Campaign, CampaignEntry, Client, ClientUser, Integration, KnowledgeDoc, Lead, PhoneLine, SyncJob, get_session, set_setting
+from app.core.db import (
+    Agent,
+    CallSession,
+    Campaign,
+    CampaignEntry,
+    Client,
+    ClientUser,
+    CustomTool,
+    IncomingWebhook,
+    Integration,
+    KnowledgeDoc,
+    Lead,
+    OutgoingWebhook,
+    PhoneLine,
+    SyncJob,
+    WebhookDelivery,
+    get_session,
+    set_setting,
+)
 from app.core.security import Principal, principal, require_admin
 from app.providers import catalog
 from app.telephony import lines
@@ -131,6 +149,10 @@ async def delete_client(client_id: str, who: Principal = Depends(require_admin),
     db.exec(delete(KnowledgeDoc).where(KnowledgeDoc.client_id == client_id))
     db.exec(delete(SyncJob).where(SyncJob.client_id == client_id))
     db.exec(delete(Integration).where(Integration.client_id == client_id))
+    db.exec(delete(CustomTool).where(CustomTool.client_id == client_id))
+    db.exec(delete(WebhookDelivery).where(WebhookDelivery.client_id == client_id))
+    db.exec(delete(IncomingWebhook).where(IncomingWebhook.client_id == client_id))
+    db.exec(delete(OutgoingWebhook).where(OutgoingWebhook.client_id == client_id))
     db.delete(client)
     db.commit()
 

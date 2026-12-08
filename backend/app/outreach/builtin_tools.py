@@ -1,9 +1,11 @@
-"""Tools VoicePilot gives an agent by itself (besides the HTTP tools in its config), used the same
-way by phone/browser calls (app.voice.bot) and the chat test (app.api.testing):
+"""Tools VoicePilot gives an agent by itself, used the same way by phone/browser calls
+(app.voice.bot) and the chat test (app.api.testing). The client's own APIs (Integrations → Custom
+tools, app.integrations.custom_tools) run through the same BuiltinTool shape.
 
 - search_knowledge_base: when the agent's knowledge base is too large to put in the prompt.
 - check_availability / book_appointment: when the client connected Google Calendar or Calendly for
-  this agent. If both apply, Calendly is used.
+  this agent. If both apply, Calendly is used. A booking on a phone call is sent to the client's
+  outgoing webhooks (appointment.booked).
 """
 
 from collections.abc import Awaitable, Callable
@@ -25,6 +27,8 @@ class BuiltinTool:
     parameters: dict
     required: list[str]
     run: Callable[[dict], Awaitable[dict]]
+    wait_message: str = ""  # said while it runs (custom tools)
+    custom: bool = False  # one of the client's own APIs (shown in the call's transcript)
 
 
 def _knowledge_tool(docs: list[KnowledgeDoc]) -> BuiltinTool:
@@ -74,7 +78,7 @@ def calendar_prompt(calendar: Integration, lead: Lead | None) -> str:
     return text
 
 
-def _calendar_tools(integration_id: str, provider: str, lead_id: str) -> list[BuiltinTool]:
+def _calendar_tools(integration_id: str, provider: str, lead_id: str, call_id: str = "") -> list[BuiltinTool]:
     from app.integrations import calendly, google
 
     module = calendly if provider == "calendly" else google
@@ -110,10 +114,14 @@ def _calendar_tools(integration_id: str, provider: str, lead_id: str) -> list[Bu
             except Exception as e:
                 logger.warning(f"Calendar booking failed: {e}")
                 return {"booked": False, "reason": "The booking didn't go through. Offer to have someone call back to confirm a time."}
-            if result.get("booked") and lead is not None:
-                lead.fields = {**(lead.fields or {}), "appointment": result["when"]}
-                lead.updated_at = now()
-                db.add(lead)
+            if result.get("booked"):
+                if lead is not None:
+                    lead.fields = {**(lead.fields or {}), "appointment": result["when"]}
+                    lead.updated_at = now()
+                    db.add(lead)
+                from app.integrations import webhooks  # avoids an import cycle at load
+
+                webhooks.notify_booking(db, call_id, lead, {"start": start, "when": result.get("when", ""), "calendar": provider, "name": name, "notes": notes})
                 db.commit()
         return result
 
@@ -142,7 +150,7 @@ def _calendar_tools(integration_id: str, provider: str, lead_id: str) -> list[Bu
     ]
 
 
-def builtin_tools(db: Session, agent: Agent, lead: Lead | None, search_docs: list[KnowledgeDoc]) -> tuple[list[BuiltinTool], list[str]]:
+def builtin_tools(db: Session, agent: Agent, lead: Lead | None, search_docs: list[KnowledgeDoc], call_id: str = "") -> tuple[list[BuiltinTool], list[str]]:
     """The agent's built-in tools for this call, and the prompt sections that explain them."""
     tools: list[BuiltinTool] = []
     prompts: list[str] = []
@@ -150,6 +158,6 @@ def builtin_tools(db: Session, agent: Agent, lead: Lead | None, search_docs: lis
         tools.append(_knowledge_tool(search_docs))
     calendar = calendar_for(db, agent)
     if calendar is not None:
-        tools += _calendar_tools(calendar.id, calendar.provider, lead.id if lead else "")
+        tools += _calendar_tools(calendar.id, calendar.provider, lead.id if lead else "", call_id)
         prompts.append(calendar_prompt(calendar, lead))
     return tools, prompts

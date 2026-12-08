@@ -593,36 +593,6 @@
   margin-top: -6px;
 }
 
-/* Tools editor */
-.tool {
-  grid-column: 1 / -1;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  overflow: hidden;
-}
-
-.tool-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px 10px 14px;
-  background: var(--surface-2);
-  border-bottom: 1px solid var(--border);
-}
-
-.tool-head code {
-  font-weight: 600;
-  color: var(--text);
-}
-
-.tool-body {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-  padding: 16px;
-}
-
 /* ================================================================ playground */
 
 .test-panel {
@@ -1252,7 +1222,6 @@
 
 @media (max-width: 640px) {
   .section-body,
-  .tool-body,
   .choice-cards,
   .choice-cards.providers {
     grid-template-columns: minmax(0, 1fr);

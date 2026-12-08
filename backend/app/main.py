@@ -12,12 +12,14 @@ from pydantic import ValidationError
 
 import asyncio
 
-from app.api import auth, calls, campaigns, client_logins, clients, integrations, knowledge, leads, live, meta, phone_lines, testing, usage
+from app.api import auth, calls, campaigns, client_logins, clients, custom_integrations, integrations, knowledge, leads, live, meta, phone_lines, testing, usage
 from app.core.accounts import seed_client_logins
 from app.core import config
 from app.core.db import init_db
 from app.core.security import AuthMiddleware
+from app.integrations.custom_tools import migrate_agent_tools
 from app.integrations.sync import run_forever as run_integrations
+from app.integrations.webhooks import run_forever as run_webhooks
 from app.outreach.campaigns import run_forever as run_campaigns
 
 FRONTEND_DIST = config.BACKEND_DIR.parent / "frontend" / "dist"
@@ -27,6 +29,7 @@ FRONTEND_DIST = config.BACKEND_DIR.parent / "frontend" / "dist"
 async def lifespan(app: FastAPI):
     init_db()
     seed_client_logins()  # once: a portal login for every client created before logins existed
+    migrate_agent_tools()  # once: tools from agents' configs move to Integrations → Custom tools
     from app.providers import catalog
 
     ready = [info["name"] for p, info in catalog.providers().items() if catalog.configured(p)]
@@ -37,6 +40,7 @@ async def lifespan(app: FastAPI):
     runners = [
         asyncio.create_task(run_campaigns()),  # campaigns + marking unanswered dials
         asyncio.create_task(run_integrations()),  # CRM / sheet imports + write-backs
+        asyncio.create_task(run_webhooks()),  # outgoing webhook events, with retries
     ]
     yield
     for runner in runners:
@@ -54,7 +58,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for module in (auth, meta, clients, client_logins, phone_lines, testing, live, calls, usage, leads, campaigns, knowledge, integrations):
+for module in (auth, meta, clients, client_logins, phone_lines, testing, live, calls, usage, leads, campaigns, knowledge, integrations, custom_integrations):
     app.include_router(module.router)
 
 
